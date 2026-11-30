@@ -276,13 +276,19 @@ class Terminal:
             self.console.print(table)
 
     def bruteforce(self, data: dict[str, Any]) -> None:
-        self.section("Subdomain brute force", f"{len(data['found'])} found / {data['tried']} tried in {data['duration_seconds']}s")
+        recursive = data.get("recursive", {})
+        total = len(data["found"]) + len(recursive)
+        self.section("Subdomain brute force", f"{total} found / {data['tried']} tried in {data['duration_seconds']}s")
         if data.get("wildcard_ips"):
             self.warn(f"wildcard detected ({', '.join(data['wildcard_ips'])}): {data['filtered_wildcard']} hits filtered")
-        table = _table("Host", "Address", "CNAME")
+        if data.get("wildcard_parents"):
+            self.warn(f"wildcard sub-zones: {', '.join(data['wildcard_parents'])}")
+        table = _table("Host", "Address", "CNAME", "Found under")
         for host, info in sorted(data["found"].items()):
-            table.add_row(host, ", ".join(info["a"]), f"[dim]{escape(info.get('cname', ''))}[/]")
-        if data["found"]:
+            table.add_row(host, ", ".join(info["a"]), f"[dim]{escape(info.get('cname', ''))}[/]", "[dim]apex[/]")
+        for host, info in sorted(recursive.items()):
+            table.add_row(host, ", ".join(info["a"]), f"[dim]{escape(info.get('cname', ''))}[/]", f"[dim]{escape(info['parent'])}[/]")
+        if total:
             self.console.print(table)
 
     def ipintel(self, data: dict[str, Any]) -> None:
@@ -361,6 +367,8 @@ class Terminal:
                 self.console.print(f"  {r['host']}  [dim]{escape(issues)}[/]")
         if data.get("new_names_from_certs"):
             self.console.print(f"[yellow]New names in certificates:[/] {escape(', '.join(data['new_names_from_certs'][:15]))}")
+        if data.get("extras"):
+            self.http_extras(data["extras"])
 
     def checks(self, data: dict[str, Any]) -> None:
         self.section("DNS posture")
@@ -410,3 +418,159 @@ class Terminal:
 
     def export_text(self) -> str:
         return "\n".join(line.rstrip() for line in self.console.export_text().splitlines()) + "\n"
+
+    def srv(self, data: dict[str, Any]) -> None:
+        total = len(data.get("srv", [])) + len(data.get("txt", [])) + len(data.get("hosts", []))
+        self.section("SRV & well-known names", f"{total} found")
+        if data.get("srv"):
+            table = _table("SRV name", "Service", "Target:port")
+            for item in data["srv"]:
+                targets = ", ".join(f"{r['target']}:{r['port']}" for r in item["records"][:4])
+                table.add_row(item["name"], escape(item["service"]), escape(targets))
+            self.console.print(table)
+        if data.get("hosts"):
+            table = _table("Host", "Meaning", "CNAME / address")
+            for item in data["hosts"]:
+                table.add_row(item["name"], escape(item["meaning"]),
+                              f"[dim]{escape(item.get('cname') or ', '.join(item.get('a', [])[:2]))}[/]")
+            self.console.print(table)
+        if data.get("txt"):
+            table = _table("TXT name", "Meaning", "Value")
+            for item in data["txt"]:
+                table.add_row(item["name"], escape(item["meaning"]), f"[dim]{escape(_short(item['values'][0], 60))}[/]")
+            self.console.print(table)
+        if not total:
+            self.console.print("[dim]no SRV service or well-known name published[/]")
+
+    def cloud(self, data: dict[str, Any]) -> None:
+        self.section("Cloud tenants & SaaS", f"brand guess: {', '.join(data.get('brands', []))}")
+        ms = data.get("microsoft") or {}
+        if ms.get("namespace") in ("Managed", "Federated"):
+            rows: list[tuple[str, Any]] = [("Microsoft 365", Text(f"{ms['namespace']} tenant", style="bold")),
+                                           ("Tenant ID", ms.get("tenant_id", "?")), ("Region", ms.get("tenant_region") or "?"),
+                                           ("Brand name", ms.get("brand") or "-")]
+            if ms.get("federation_url"):
+                rows.append(("Federation", Text(ms["federation_url"], style="yellow")))
+            self.kv(rows)
+        else:
+            self.console.print(f"[dim]Microsoft 365: {escape(ms.get('error') or 'domain not registered in Entra ID')}[/]")
+        if data.get("saas"):
+            table = _table("Platform", "Tenant", "Meaning", "Check")
+            for item in data["saas"]:
+                check = item["method"] + (f" [yellow]({escape(item['unconfirmed'])})[/]" if item.get("unconfirmed") else "")
+                table.add_row(item["platform"], escape(item["url"]), escape(item["meaning"]), check)
+            self.console.print()
+            self.console.print(table)
+            self.console.print("[dim]tenants are guessed from the brand name: confirm they belong to the target[/]")
+        for fb in data.get("firebase", []):
+            states = {**fb["database"], **fb["storage"]}
+            line = "  ".join(f"{escape(k.replace('https://', ''))} [{'bold red' if 'PUBLIC' in v else 'green' if v == 'locked' else 'dim'}]{v}[/]"
+                             for k, v in states.items())
+            self.console.print(f"[bold]Firebase {escape(fb['project'])}[/]  {line}")
+
+    def zone_walk(self, data: dict[str, Any]) -> None:
+        names = data.get("names", {})
+        self.section("NSEC zone walking", data.get("mode", ""))
+        if not names:
+            self.console.print(f"[dim]{escape(data.get('note') or data.get('error') or 'zone is not signed: nothing to walk')}[/]")
+            return
+        state = "complete" if data.get("complete") else escape(data.get("note") or data.get("error") or "partial")
+        self.console.print(f"[bold red]{len(names)} names enumerated[/] ({state}, {data.get('duration_seconds')}s)")
+        resolved = data.get("resolved", {})
+        table = _table("Name", "Types", "Address")
+        shown = list(names.items()) if self.verbose else list(names.items())[:40]
+        for name, types in shown:
+            useful = [t for t in types if t not in ("NSEC", "RRSIG")]
+            table.add_row(name, escape(" ".join(useful)), f"[dim]{escape(', '.join(resolved.get(name, [])[:2]))}[/]")
+        self.console.print(table)
+        if len(names) > len(shown):
+            self.console.print(f"[dim]… {len(names) - len(shown)} more (use -v, --json or --html)[/]")
+
+    def permutations(self, data: dict[str, Any]) -> None:
+        found = data.get("found", {})
+        self.section("Permutations", f"{len(found)} new / {data['tried']} tried ({data['generated']} generated)")
+        if data.get("wildcard_ips"):
+            self.warn(f"wildcard at the apex ({', '.join(data['wildcard_ips'])}): matching answers filtered")
+        if found:
+            table = _table("Host", "Address", "CNAME")
+            for host, info in sorted(found.items()):
+                table.add_row(host, escape(", ".join(info.get("a", [])[:3])), f"[dim]{escape(info.get('cname', ''))}[/]")
+            self.console.print(table)
+        else:
+            self.console.print("[dim]no additional host found[/]")
+
+    def netblocks(self, data: dict[str, Any]) -> None:
+        self.section("Organisation netblocks", f"{len(data.get('ranges', []))} ranges · {data.get('swept', 0)} IPs swept")
+        if data.get("ranges"):
+            table = _table("CIDR", "Source", "Owner")
+            for item in data["ranges"]:
+                table.add_row(item["cidr"], escape(item["source"]), f"[dim]{escape(_short(item.get('owner', ''), 50))}[/]")
+            self.console.print(table)
+        else:
+            self.console.print("[dim]no netblock attributed to the organisation (SPF ip4/ip6, whois owner or ASN name)[/]")
+            return
+        ptr = data.get("ptr", {})
+        if ptr:
+            in_domain = set(data.get("hosts_in_domain", []))
+            by_name: dict[str, list[str]] = {}
+            for ip, names in ptr.items():
+                for name in names:
+                    by_name.setdefault(name, []).append(ip)
+            ordered = sorted(by_name.items(), key=lambda kv: (kv[0] not in in_domain, kv[0]))
+            table = _table("PTR name", "IPs", title=f"Reverse DNS ({len(ptr)} IPs answered, {len(by_name)} distinct names)")
+            shown = ordered if self.verbose else ordered[:30]
+            for name, ips in shown:
+                ip_text = ips[0] if len(ips) == 1 else f"{ips[0]} … {ips[-1]} ({len(ips)})"
+                table.add_row(f"[bold]{escape(name)}[/]" if name in in_domain else escape(name), ip_text)
+            self.console.print(table)
+            if len(ordered) > len(shown):
+                self.console.print(f"[dim]… {len(ordered) - len(shown)} more names (use -v)[/]")
+        if data.get("truncated"):
+            self.console.print("[dim]sweep stopped at --ptr-limit[/]")
+
+    def http_extras(self, data: dict[str, Any]) -> None:
+        origins = [o for o in data.get("origins", []) if any(o.get(k) for k in ("security_txt", "robots", "sitemap", "favicon", "favicon_declared"))]
+        if not origins:
+            return
+        self.console.print()
+        table = _table("Origin", "security.txt", "robots.txt", "Sitemap", "Favicon hash", title="Origin files")
+        for row in origins:
+            sec = row.get("security_txt")
+            sec_cell = "[dim]-[/]"
+            if sec:
+                bounty = f" [green]{escape(', '.join(sec['bug_bounty']))}[/]" if sec.get("bug_bounty") else ""
+                expired = " [red]expired[/]" if sec.get("expired") else ""
+                sec_cell = escape(_short((sec.get("contact") or ["yes"])[0], 30)) + bounty + expired
+            robots = row.get("robots")
+            robots_cell = (f"{robots['disallow_count']} disallow" + (f" [yellow]{len(robots['interesting'])} sensitive[/]" if robots.get("interesting") else "")) if robots else "[dim]-[/]"
+            sitemap = row.get("sitemap")
+            sitemap_cell = f"{sitemap['urls']} URLs" if sitemap else "[dim]-[/]"
+            hashes = [str(row[k]["hash"]) for k in ("favicon", "favicon_declared") if row.get(k)]
+            table.add_row(row["origin"], sec_cell, robots_cell, sitemap_cell, " / ".join(hashes) or "[dim]-[/]")
+        self.console.print(table)
+        for group in data.get("favicon_groups", [])[:3]:
+            self.console.print(f"[dim]favicon[/] {escape(group['shodan'])}  [dim]{escape(group['fofa'])}[/]  [dim]({len(group['origins'])} origin(s))[/]")
+        interesting = [(r["origin"], r["robots"]["interesting"]) for r in origins if (r.get("robots") or {}).get("interesting")]
+        for origin, paths in interesting[: (len(interesting) if self.verbose else 3)]:
+            self.console.print(f"[yellow]robots[/] {escape(origin)}  [dim]{escape(', '.join(paths[:10]))}[/]")
+        if data.get("new_hosts"):
+            self.console.print(f"[yellow]New names in sitemaps:[/] {escape(', '.join(data['new_hosts'][:15]))}")
+
+    def diff(self, data: dict[str, Any]) -> None:
+        if not data.get("previous_scan"):
+            self.section("Changes", "no previous scan: this one becomes the baseline")
+            return
+        changes = data.get("changes", {})
+        self.section("Changes", f"since {str(data['previous_scan'])[:19].replace('T', ' ')} UTC")
+        if not changes:
+            self.console.print(f"[green]nothing changed[/] [dim](compared: {', '.join(data.get('compared', []))})[/]")
+            return
+        table = _table("What", "Change", "Items")
+        for key, change in changes.items():
+            for sign, items, style in (("+", change["added"], "green"), ("-", change["removed"], "red")):
+                if items:
+                    shown = items if self.verbose else items[:6]
+                    more = f" (+{len(items) - len(shown)})" if len(items) > len(shown) else ""
+                    text = ", ".join(_short(i, 400 if self.verbose else 70) for i in shown)
+                    table.add_row(key, f"[{style}]{sign}{len(items)}[/]", escape(text) + more)
+        self.console.print(table)

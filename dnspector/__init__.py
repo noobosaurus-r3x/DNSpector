@@ -1,3 +1,3 @@
 """DNSpector - DNS enumeration and analysis tool for security assessments."""
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"

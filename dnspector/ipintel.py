@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -14,7 +15,7 @@ import requests
 
 from dnspector.resolver import query, system_resolver, txt_strings
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.1; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.2; +https://github.com/noobosaurus-r3x/DNSpector)"
 
 # ASN -> network type. "cdn" = reverse proxy hiding the origin; "cloud" = hosting that is often the origin.
 CDN_ASNS = {
@@ -44,21 +45,29 @@ def _cymru_origin_name(ip: str) -> str:
     return ".".join(reversed(nibbles)) + ".origin6.asn.cymru.com"
 
 
-def cymru_bulk(ips: list[str], timeout: float = 15.0) -> dict[str, dict[str, Any]]:
-    """One TCP connection to whois.cymru.com for every IP (fast, recommended for bulk lookups)."""
+def cymru_bulk(ips: list[str], timeout: float = 15.0, attempts: int = 3) -> dict[str, dict[str, Any]]:
+    """One TCP connection to whois.cymru.com for every IP (fast, recommended for bulk lookups).
+
+    Retried with a pause: after a brute force the local resolver may be throttled and fail to resolve whois.cymru.com.
+    """
     if not ips:
         return {}
     payload = "begin\nverbose\n" + "\n".join(ips) + "\nend\n"
-    try:
-        with socket.create_connection(("whois.cymru.com", 43), timeout=timeout) as sock:
-            sock.sendall(payload.encode())
-            chunks = []
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-    except OSError:
+    chunks: list[bytes] = []
+    for attempt in range(attempts):
+        chunks = []
+        try:
+            with socket.create_connection(("whois.cymru.com", 43), timeout=timeout) as sock:
+                sock.sendall(payload.encode())
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            break
+        except OSError:
+            time.sleep(2.0 * (attempt + 1))
+    if not chunks:
         return {}
     out: dict[str, dict[str, Any]] = {}
     for line in b"".join(chunks).decode(errors="replace").splitlines():
@@ -115,10 +124,17 @@ def classify(asn: int | None, org: str, cnames: list[str]) -> tuple[str, str]:
     return "other", org.split(",")[0].split(" - ")[-1].strip() if org else ""
 
 
-def internetdb(ip: str, session: requests.Session, timeout: float) -> dict[str, Any] | None:
-    try:
-        response = session.get(f"https://internetdb.shodan.io/{ip}", timeout=timeout, headers={"User-Agent": USER_AGENT})
-    except requests.RequestException:
+def internetdb(ip: str, session: requests.Session, timeout: float, attempts: int = 3) -> dict[str, Any] | None:
+    response = None
+    for attempt in range(attempts):
+        try:
+            response = session.get(f"https://internetdb.shodan.io/{ip}", timeout=timeout, headers={"User-Agent": USER_AGENT})
+        except requests.RequestException:
+            response = None
+        if response is not None and response.status_code not in (429, 500, 502, 503, 504):
+            break
+        time.sleep(1.5 * (attempt + 1))
+    if response is None:
         return None
     if response.status_code == 404:
         return {"ports": [], "hostnames": [], "cpes": [], "tags": [], "vulns": []}

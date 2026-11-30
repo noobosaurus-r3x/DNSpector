@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -102,6 +105,122 @@ TAKEOVER_FINGERPRINTS: dict[str, str] = {
     "worksites.net": "Worksites - check for 'Hello! Sorry, but the website you're looking for doesn't exist'",
     "clients.pingdom.com": "Pingdom - verify",
 }
+
+
+# Body fingerprints of unclaimed resources, adapted from the community "can-i-take-over-xyz" list.
+# status: "vulnerable" = known to be claimable, "edge" = claimable only in some cases. Always verify manually.
+TAKEOVER_SERVICES: list[tuple[str, str, str | None, bool, str]] = [  # suffix, service, body regex, NXDOMAIN claimable, status
+    ("github.io", "GitHub Pages", r"There isn't a GitHub Pages site here", False, "vulnerable"),
+    ("s3.amazonaws.com", "AWS S3", r"NoSuchBucket|The specified bucket does not exist", False, "vulnerable"),
+    ("s3-website", "AWS S3 website", r"NoSuchBucket|The specified bucket does not exist", False, "vulnerable"),
+    ("amazonaws.com", "AWS S3", r"<Code>NoSuchBucket</Code>", False, "vulnerable"),
+    ("elasticbeanstalk.com", "AWS Elastic Beanstalk", None, True, "vulnerable"),
+    ("azurewebsites.net", "Azure App Service", r"404 Web Site not found", True, "vulnerable"),
+    ("cloudapp.net", "Azure Cloud Services", None, True, "vulnerable"),
+    ("cloudapp.azure.com", "Azure VM", None, True, "vulnerable"),
+    ("trafficmanager.net", "Azure Traffic Manager", None, True, "vulnerable"),
+    ("blob.core.windows.net", "Azure Blob Storage", None, True, "vulnerable"),
+    ("azureedge.net", "Azure CDN", None, True, "vulnerable"),
+    ("azure-api.net", "Azure API Management", None, True, "vulnerable"),
+    ("azurecontainer.io", "Azure Container Instances", None, True, "vulnerable"),
+    ("herokuapp.com", "Heroku", r"No such app|There's nothing here, yet", False, "edge"),
+    ("herokudns.com", "Heroku", r"No such app|There's nothing here, yet", False, "edge"),
+    ("ghost.io", "Ghost", r"Domain error|Failed to resolve DNS path for this host|The thing you were looking for is no longer here", False, "vulnerable"),
+    ("pantheonsite.io", "Pantheon", r"404 error unknown site", False, "vulnerable"),
+    ("wordpress.com", "WordPress.com", r"Do you want to register", False, "vulnerable"),
+    ("surge.sh", "Surge.sh", r"project not found", False, "vulnerable"),
+    ("bitbucket.io", "Bitbucket", r"Repository not found", False, "vulnerable"),
+    ("readthedocs.io", "Read the Docs", r"unknown to Read the Docs", False, "vulnerable"),
+    ("helpjuice.com", "Helpjuice", r"We could not find what you're looking for", False, "vulnerable"),
+    ("helpscoutdocs.com", "Help Scout", r"No settings were found for this company", False, "vulnerable"),
+    ("uservoice.com", "UserVoice", r"This UserVoice subdomain is currently available", False, "vulnerable"),
+    ("ngrok.io", "ngrok", r"Tunnel .* not found|ERR_NGROK_3200", False, "vulnerable"),
+    ("ngrok-free.app", "ngrok", r"ERR_NGROK_3200", False, "vulnerable"),
+    ("feedpress.me", "FeedPress", r"The feed has not been found", False, "vulnerable"),
+    ("launchrock.com", "LaunchRock", r"It looks like you may have taken a wrong turn somewhere", False, "vulnerable"),
+    ("myjetbrains.com", "JetBrains YouTrack", r"is not a registered InCloud YouTrack", False, "vulnerable"),
+    ("hatenablog.com", "Hatena Blog", r"404 Blog is not found", False, "vulnerable"),
+    ("readme.io", "ReadMe", r"Project doesnt exist\.\.\. yet!", False, "vulnerable"),
+    ("canny.io", "Canny", r"Company Not Found|There is no such company", False, "vulnerable"),
+    ("agilecrm.com", "Agile CRM", r"Sorry, this page is no longer available", False, "vulnerable"),
+    ("furyns.com", "Gemfury", r"404: This page could not be found", False, "vulnerable"),
+    ("shortcm.li", "Short.io", r"Link does not exist", False, "vulnerable"),
+    ("uberflip.com", "Uberflip", r"The URL you've accessed does not provide a hub", False, "vulnerable"),
+    ("worksites.net", "Worksites", r"Sorry, but the website you.{1,8}re looking for doesn.{1,8}t exist", False, "vulnerable"),
+    ("surveysparrow.com", "SurveySparrow", r"Account not found", False, "vulnerable"),
+    ("lemlist.com", "lemlist", r"Team with this subdomain not found", False, "vulnerable"),
+    ("pingdom.com", "Pingdom", r"Sorry, couldn.t find the status page", False, "vulnerable"),
+    ("createsend.com", "Campaign Monitor", r"Trying to access your account\?", False, "vulnerable"),
+    ("smartjobboard.com", "SmartJobBoard", r"This job board website is either expired or its domain name is invalid", False, "vulnerable"),
+    ("airee.ru", "Airee.ru", r"Ошибка 402", False, "vulnerable"),
+    ("myshopify.com", "Shopify", r"Sorry, this shop is currently unavailable", False, "edge"),
+    ("zendesk.com", "Zendesk", r"Help Center Closed", False, "edge"),
+    ("fastly.net", "Fastly", r"Fastly error: unknown domain", False, "edge"),
+    ("netlify.app", "Netlify", r"Not Found - Request ID", False, "edge"),
+    ("netlify.com", "Netlify", r"Not Found - Request ID", False, "edge"),
+    ("webflow.io", "Webflow", r"The page you are looking for doesn.t exist or has been moved", False, "edge"),
+    ("tumblr.com", "Tumblr", r"Whatever you were looking for doesn't currently exist at this address", False, "edge"),
+    ("kinsta.cloud", "Kinsta", r"No Site For Domain", False, "edge"),
+    ("unbouncepages.com", "Unbounce", r"The requested URL was not found on this server", False, "edge"),
+    ("strikinglydns.com", "Strikingly", r"PAGE NOT FOUND", False, "edge"),
+    ("bigcartel.com", "Big Cartel", r"Oops! We couldn.{1,8}t find that page", False, "edge"),
+    ("digitaloceanspaces.com", "DigitalOcean Spaces", r"NoSuchBucket", False, "edge"),
+    ("tilda.ws", "Tilda", r"Please renew your subscription", False, "edge"),
+    ("intercom.help", "Intercom", r"Uh oh\. That page doesn.t exist", False, "edge"),
+]
+
+
+def takeover_service(target: str) -> tuple[str, str, str | None, bool, str] | None:
+    target = target.rstrip(".").lower()
+    for entry in TAKEOVER_SERVICES:
+        suffix = entry[0]
+        if target == suffix or target.endswith("." + suffix) or (suffix == "s3-website" and suffix in target):
+            return entry
+    return None
+
+
+def verify_takeover(host: str, info: dict[str, Any], timeout: float = 8.0) -> dict[str, Any] | None:
+    """Confirm a takeover candidate: NXDOMAIN on a claimable service, or the service's 'unclaimed' page."""
+    entry = takeover_service(info["target"])
+    if entry is None:
+        return None
+    _suffix, service, pattern, nxdomain_claimable, status = entry
+    verdict: dict[str, Any] = {"service": service, "status": status}
+    if info.get("dangling") and nxdomain_claimable:
+        verdict.update({"verdict": "likely", "evidence": f"{info['target']} is NXDOMAIN and {service} names can be re-registered"})
+        return verdict
+    if pattern is None:
+        verdict["verdict"] = "not vulnerable"
+        return verdict
+    ips = resolve_host_ips(host, timeout)
+    if not ips or not all(ipaddress.ip_address(ip).is_global for ip in ips):
+        verdict["verdict"] = "not checked"
+        return verdict
+    import requests  # local import: checks stays usable without network libraries in tests
+
+    try:
+        from urllib3.exceptions import InsecureRequestWarning
+
+        warnings.simplefilter("ignore", InsecureRequestWarning)
+    except ImportError:  # pragma: no cover
+        pass
+    for scheme in ("https", "http"):
+        try:
+            response = requests.get(f"{scheme}://{host}/", timeout=timeout, verify=False, allow_redirects=True,
+                                    headers={"User-Agent": "Mozilla/5.0 DNSpector/2.2"}, stream=True)
+            body = response.raw.read(150_000, decode_content=True).decode(errors="replace")
+            response.close()
+        except Exception:
+            continue
+        match = re.search(pattern, body, re.I)
+        if match:
+            verdict.update({"verdict": "fingerprint" if status == "vulnerable" else "edge case",
+                            "evidence": f"{scheme}://{host}/ returned \"{match.group(0)[:80]}\""})
+            return verdict
+        verdict["verdict"] = "not vulnerable"
+        return verdict
+    verdict["verdict"] = "unreachable"
+    return verdict
 
 
 @dataclass
@@ -281,7 +400,8 @@ def classify_cname_target(resolver: dns.resolver.Resolver, host: str, target: st
     return info
 
 
-def check_cname_takeover(resolver: dns.resolver.Resolver, report: ChecksReport, extra_hosts: dict[str, str] | None = None) -> None:
+def check_cname_takeover(resolver: dns.resolver.Resolver, report: ChecksReport, extra_hosts: dict[str, str] | None = None,
+                         verify: bool = True, timeout: float = 8.0) -> None:
     """Inspect CNAME targets of the apex, www and any supplied host->cname map."""
     candidates: dict[str, str] = {}
     for host in (report.domain, f"www.{report.domain}"):
@@ -293,6 +413,18 @@ def check_cname_takeover(resolver: dns.resolver.Resolver, report: ChecksReport, 
     for host, target in candidates.items():
         info = classify_cname_target(resolver, host, target)
         report.cname_targets[host] = info
+        if verify:
+            takeover = verify_takeover(host, info, timeout)
+            if takeover:
+                info["takeover"] = takeover
+                if takeover.get("verdict") in ("likely", "fingerprint"):
+                    report.add("HIGH", f"Subdomain takeover candidate: {host} -> {info['target']} ({takeover['service']})",
+                               f"{takeover.get('evidence', '')}. Verify manually before reporting.")
+                    continue
+                if takeover.get("verdict") == "edge case":
+                    report.add("MEDIUM", f"Possible subdomain takeover (edge case): {host} -> {info['target']} ({takeover['service']})",
+                               f"{takeover.get('evidence', '')}. Claiming depends on the provider's current rules.")
+                    continue
         if info.get("dangling"):
             report.add("HIGH", f"Dangling CNAME: {host} -> {info['target']}", info.get("service_hint", "Target is NXDOMAIN; verify whether the resource can be claimed."))
         elif info.get("service_hint"):
@@ -300,13 +432,13 @@ def check_cname_takeover(resolver: dns.resolver.Resolver, report: ChecksReport, 
 
 
 def run_checks(resolver: dns.resolver.Resolver, domain: str, timeout: float = 5.0,
-               extra_cnames: dict[str, str] | None = None) -> ChecksReport:
+               extra_cnames: dict[str, str] | None = None, verify_takeovers: bool = True) -> ChecksReport:
     report = ChecksReport(domain=domain)
     check_wildcard(resolver, report)
     check_dnssec(resolver, report)
     check_nameservers(resolver, report, timeout)
     check_reverse_dns(resolver, report)
-    check_cname_takeover(resolver, report, extra_cnames)
+    check_cname_takeover(resolver, report, extra_cnames, verify=verify_takeovers, timeout=max(timeout, 8.0))
     order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     report.findings.sort(key=lambda f: order.get(f.severity, 9))
     return report

@@ -16,12 +16,19 @@ DNSpector queries DNS directly through `dnspython` (no `dig` subprocess), checks
 | Zone transfer | `-zt` | AXFR against every authoritative nameserver (IPv4 and IPv6). Leaked names feed the subdomain list and CNAME checks. |
 | Passive subdomains | `-sd` | crt.sh, CertSpotter, HackerTarget, AlienVault OTX, urlscan.io, Wayback Machine, RapidDNS, queried concurrently, with the source of every name. |
 | Resolution | `--resolve` | Resolves passive results (A/AAAA/CNAME), filters wildcard answers and flags dangling CNAMEs. |
-| Brute force | `-b` | Active subdomain brute force with wildcard detection and filtering, built-in wordlist or `-W`, optional `--rate` limit. |
+| Brute force | `-b` | Wordlist brute force with wildcard detection and filtering, built-in wordlist or `-W`, optional `--rate` limit. Also brute-forces under discovered sub-zones such as `*.staging.aws`, with wildcard detection per sub-zone. Only runs when `-b` is given: `-a` and `-A` never include it. |
 | IP intel | `-i` | ASN, organisation and country for every IP (Team Cymru), CDN vs cloud vs other classification, possible origin IPs behind a CDN, open ports and CVEs from Shodan InternetDB (passive, no key). |
-| Web probing | `-H` | For every live host: redirect chain, status, title, technologies and WAF/CDN, security header grade (A-F), CSP weaknesses, cookie flags, CORS header, TLS issuer/expiry/validity, new names from certificate SANs. Flags non-production hosts reachable without auth, directory listings, admin panels. |
-| Posture checks | `-c` | Wildcard DNS, DNSSEC chain (DS vs DNSKEY), nameserver health (lame delegation, authoritative flag, SOA serial drift, parent/child NS mismatch), open recursion on authoritative servers, reverse DNS, CNAME takeover hints for ~80 third-party services. |
+| Web probing | `-H` | For every live host: redirect chain, status, title, technologies and WAF/CDN, security header grade (A-F), CSP weaknesses, cookie flags, CORS header, TLS issuer/expiry/validity, new names from certificate SANs. Per origin: security.txt (contacts, bug bounty policy, expiry), robots.txt (sensitive paths), sitemap.xml (new hosts) and favicon hashes ready for Shodan and FOFA. Flags non-production hosts reachable without auth, directory listings, admin panels. |
+| SRV & well-known names | `-s` | 45 SRV services (Active Directory, Kerberos, SIP/Teams, XMPP, mail, CalDAV, KMS...), well-known TXT names (`_acme-challenge`, `_amazonses`, `_atproto`...) and hosts that reveal vendors (`autodiscover`, `lyncdiscover`, `enterpriseregistration`, `adfs`...). |
+| Cloud tenants & SaaS | `-C` | Microsoft 365 / Entra ID tenant ID, region and federation (ADFS URL), probable SaaS tenants named after the brand (SharePoint, onmicrosoft, Okta, Atlassian, Slack, Zendesk, Freshdesk, ServiceNow, Salesforce, Webex, Zoom), Firebase Realtime Database and Storage exposure for projects referenced in TXT records. |
+| NSEC zone walking | `-zw` | Enumerates every name of a zone signed with plain NSEC, like an AXFR. Detects NSEC3 and synthetic answers (Cloudflare) and stops cleanly. |
+| Permutations | `-P` | Generates variants of names already discovered (environment swaps, number increments, prefixes, new levels) and resolves them, with wildcard filtering. No wordlist involved. |
+| Netblocks | `-N` | Finds the organisation's own ranges from SPF `ip4`/`ip6`, whois owners (RIPEstat) and ASNs named after the brand, then sweeps PTR records over them. |
+| Posture checks | `-c` | Wildcard DNS, DNSSEC chain (DS vs DNSKEY), nameserver health (lame delegation, authoritative flag, SOA serial drift, parent/child NS mismatch), open recursion on authoritative servers, reverse DNS, CNAME takeover hints for ~80 services, and takeover confirmation: NXDOMAIN on a claimable service or the provider's "unclaimed" page for ~55 services. |
 
-Every scan ends with a severity-sorted summary. Output is available as a terminal view, plain text, JSON and a self-contained HTML report.
+Every scan ends with a severity-sorted summary. Output is available as a terminal view, plain text, JSON and a self-contained HTML report. With `--diff`, each scan is saved and compared with the previous one (new subdomains, records, IPs, web services, findings).
+
+None of the modules needs an API key.
 
 ## Installation
 
@@ -51,6 +58,9 @@ dnspector example.com -e -c              # email security + DNS posture
 dnspector example.com -sd -i -H          # subdomains, IP/ASN intel, web probing
 dnspector example.com -a --html report.html
 dnspector example.com -b -W words.txt --rate 50
+dnspector example.com -A -n 1.1.1.1      # every module except brute force, on a public resolver
+dnspector example.com -A -b -n 1.1.1.1   # same, plus brute force
+dnspector example.com -a --diff          # what changed since the last run (cron-friendly)
 dnspector example.com -n 1.1.1.1         # use a specific resolver
 dnspector example.com -n ns1.example.com -zt
 ```
@@ -69,7 +79,11 @@ cat scope.txt | dnspector -c --json
 |---|---|
 | `-n NS` | Resolver or nameserver to query (IP or hostname). |
 | `-iL FILE` | Read targets from a file. `*.` prefixes and comments are handled. |
-| `-a` | Run every module except brute force. |
+| `-a` | Run every light module. |
+| `-A` | `-a` plus permutations and netblocks. Brute force stays separate: add `-b` explicitly. |
+| `--diff` / `--save` | Compare with the last saved scan, or just save it. History lives in `~/.local/share/dnspector/scans` (`--state-dir`), readable by you only. |
+| `--perm-limit N` / `--walk-limit N` / `--ptr-limit N` | Caps for `-P`, `-zw` and `-N`. |
+| `--no-verify-takeover` | In `-c`, do not fetch pages to confirm takeover fingerprints. |
 | `--html FILE` | Write a self-contained HTML report (no external assets, light and dark theme, filterable tables). |
 | `--http-limit N` | Max hosts probed by `-H` (default 100). |
 | `--no-internetdb` | Do not send IPs to Shodan InternetDB in `-i`. |
@@ -115,6 +129,9 @@ HIGH 2  MEDIUM 2  LOW 5  INFO 3
 - Brute force, zone transfers and `-H` send traffic to the target's infrastructure. Stay within scope.
 - `-H` never probes hosts that resolve to loopback or private addresses, so a hostile zone cannot point the scanner at your own network.
 - `-i` sends the discovered IPs to Team Cymru and Shodan InternetDB. Use `--no-internetdb` to skip Shodan.
+- `-C` queries Microsoft and the SaaS platforms about the brand name. SaaS tenants are guesses from the name: confirm ownership before using them. Firebase checks only record whether a resource is readable; no content is downloaded.
+- `-b` and `-P` send thousands of queries. Home routers often throttle after a burst, so use `-n 1.1.1.1` or `--rate`.
+- Takeover confirmations come from community fingerprints. Always verify by hand before reporting.
 - Some public resolvers geo-block certain countries and answer REFUSED. Propagation reports this instead of treating it as a DNS problem.
 
 ## Development
@@ -139,10 +156,17 @@ dnspector/
   propagation.py     public resolver comparison
   zone_transfer.py   AXFR
   subdomains.py      passive sources and resolution
-  bruteforce.py      active brute force
+  bruteforce.py      wordlist brute force, apex and sub-zones
   ipintel.py         ASN, CDN classification, Shodan InternetDB
   http_probe.py      web probing, headers, CSP, cookies, TLS
-  checks.py          posture checks and takeover fingerprints
+  checks.py          posture checks, takeover fingerprints and confirmation
+  wellknown.py       SRV services and well-known names
+  cloud.py           Microsoft 365 / Entra, SaaS tenants, Firebase
+  zone_walk.py       NSEC zone walking
+  permutations.py    permutations of discovered names
+  netblocks.py       organisation netblocks and PTR sweep
+  web_extras.py      favicon hash, security.txt, robots.txt, sitemap
+  history.py         scan history and diff
   term.py            terminal renderer (rich)
   html_report.py     self-contained HTML report
   output.py          JSON serialisation

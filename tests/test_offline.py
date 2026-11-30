@@ -5,7 +5,8 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from dnspector import checks, cli, email_security, html_report, http_probe, intel, ipintel, propagation, records, subdomains, zone_transfer
+from dnspector import (bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
+                       permutations, propagation, records, subdomains, web_extras, wellknown, zone_transfer, zone_walk)
 from dnspector.resolver import QueryResult, normalize_domain, txt_strings
 from dnspector.zone_transfer import AxfrResult
 
@@ -211,6 +212,15 @@ class CliParsing(unittest.TestCase):
         args, _ = self.parse(["example.com", "-t", "3", "-q", "-T", "5"])
         self.assertEqual((args.timeout, args.quiet, args.threads), (3.0, True, 5))
 
+    def test_brute_force_never_comes_from_presets(self):
+        for flags in (["-a"], ["-A"]):
+            args, _ = self.parse(["example.com", *flags])
+            self.assertFalse(args.bruteforce, flags)
+        args, _ = self.parse(["example.com", "-A"])
+        self.assertTrue(args.permutations and args.netblocks)
+        args, _ = self.parse(["example.com", "-A", "-b"])
+        self.assertTrue(args.bruteforce)
+
     def test_resolve_implies_subdomain(self):
         args, _ = self.parse(["example.com", "--resolve"])
         self.assertTrue(args.subdomain)
@@ -343,6 +353,190 @@ class Propagation(unittest.TestCase):
             data = propagation.check("example.com", resolvers=resolvers)
         self.assertEqual(data["consistency"]["A"]["agree"], 2)
         self.assertEqual([o["resolver"] for o in data["outliers"]], ["Q"])
+
+
+class Permutations(unittest.TestCase):
+    def test_generation_covers_env_swaps_numbers_and_new_levels(self):
+        known = {"api.staging.aws.example.com", "web01.example.com", "admin-dev.example.com"}
+        names = set(permutations.generate(known, "example.com"))
+        for expected in ("api.prod.aws", "web02", "admin-staging", "dev-web01", "api.dev.aws"):
+            self.assertIn(expected, names)
+        self.assertFalse({"api.staging.aws", "web01", "admin-dev"} & names)  # known names are never re-generated
+        self.assertTrue(all(len(label) <= 63 for n in names for label in n.split(".")))
+
+    def test_limit_and_parent_zones(self):
+        known = {f"h{i}.staging.aws.example.com" for i in range(30)}
+        self.assertLessEqual(len(permutations.generate(known, "example.com", limit=50)), 50)
+        self.assertEqual(bruteforce.parent_zones(known, "example.com")[:2], ["staging.aws", "aws"])
+
+
+class RecursiveBruteforce(unittest.TestCase):
+    def test_recursion_runs_under_sub_zones_and_skips_known(self):
+        calls = []
+
+        def fake_bruteforce(resolver, zone, words, threads=20, rate=0.0, progress=None):
+            calls.append(zone)
+            sub = bruteforce.BruteforceReport(domain=zone, tried=len(words))
+            if zone == "staging.example.com":
+                sub.found = {"api.staging.example.com": {"a": ["192.0.2.1"]}, "web.staging.example.com": {"a": ["192.0.2.2"]}}
+            return sub
+
+        report = bruteforce.BruteforceReport(domain="example.com")
+        with mock.patch.object(bruteforce, "bruteforce", fake_bruteforce):
+            bruteforce.recursive_bruteforce(None, report, {"web.staging.example.com"}, words=["api", "web"])
+        self.assertEqual(calls, ["staging.example.com"])
+        self.assertEqual(report.recursive, {"api.staging.example.com": {"a": ["192.0.2.1"], "parent": "staging.example.com"}})
+
+
+class ZoneWalk(unittest.TestCase):
+    def test_walk_follows_chain_and_detects_black_lies(self):
+        import dns.name
+        chain = {"example.com.": ("a.example.com.", ["A", "NS", "SOA"]), "a.example.com.": ("mail.example.com.", ["A"]),
+                 "mail.example.com.": ("example.com.", ["MX"])}
+
+        def fake_next(server, current, timeout):
+            nxt, types = chain[current.to_text()]
+            return dns.name.from_text(nxt), types
+
+        table = {("example.com", "NS"): ["ns1.example.com."], ("example.com", "DNSKEY"): ["257 3 13 x"], ("example.com", "NSEC3PARAM"): []}
+        with mock.patch.object(zone_walk, "query", fake_query_factory(table)), \
+             mock.patch.object(zone_walk, "resolve_host_ips", lambda h, t: ["192.0.2.1"]), \
+             mock.patch.object(zone_walk, "next_name", fake_next):
+            data = zone_walk.walk(None, "example.com", resolve=False)
+        self.assertEqual((data["mode"], data["complete"]), ("nsec", True))
+        self.assertEqual(data["names"], {"a.example.com": ["A"], "mail.example.com": ["MX"]})
+        self.assertEqual(zone_walk.findings(data)[0]["severity"], "LOW")
+
+        chain = {"example.com.": ("\\000.example.com.", ["A"])}
+        with mock.patch.object(zone_walk, "query", fake_query_factory(table)), \
+             mock.patch.object(zone_walk, "resolve_host_ips", lambda h, t: ["192.0.2.1"]), \
+             mock.patch.object(zone_walk, "next_name", fake_next):
+            data = zone_walk.walk(None, "example.com", resolve=False)
+        self.assertEqual(data["mode"], "nsec-synthetic")
+        self.assertEqual(data["names"], {})
+
+    def test_nsec3_is_not_walked(self):
+        table = {("example.com", "NS"): ["ns1.example.com."], ("example.com", "DNSKEY"): ["257 3 13 x"],
+                 ("example.com", "NSEC3PARAM"): ["1 0 0 -"]}
+        with mock.patch.object(zone_walk, "query", fake_query_factory(table)), \
+             mock.patch.object(zone_walk, "resolve_host_ips", lambda h, t: ["192.0.2.1"]):
+            self.assertEqual(zone_walk.walk(None, "example.com")["mode"], "nsec3")
+
+
+class WellKnown(unittest.TestCase):
+    def test_active_directory_srv_is_reported(self):
+        data = {"srv": [{"name": "_ldap._tcp.dc._msdcs.example.com", "service": "Active Directory domain controllers",
+                         "records": [{"target": "dc1.corp.example.com", "port": 389, "priority": 0, "weight": 0}]}],
+                "txt": [], "hosts": [{"name": "adfs.example.com", "meaning": "ADFS federation server"}]}
+        titles = [f["title"] for f in wellknown.findings(data)]
+        self.assertIn("Active Directory / Kerberos SRV records in public DNS", titles)
+        self.assertIn("Federation server exposed: adfs.example.com", titles)
+
+
+class Cloud(unittest.TestCase):
+    def test_brand_candidates(self):
+        self.assertEqual(cloud.brand_candidates("example.co.uk"), ["example"])
+        self.assertEqual(cloud.brand_candidates("my-brand.fr"), ["my-brand", "mybrand"])
+
+    def test_findings_never_expose_content(self):
+        data = {"microsoft": {"namespace": "Federated", "tenant_id": "x", "tenant_region": "EU", "federation_host": "adfs.example.com"},
+                "saas": [{"platform": "Okta", "url": "https://example.okta.com/", "meaning": "SSO", "method": "http"}],
+                "firebase": [{"project": "p", "database": {"https://p.firebaseio.com": "PUBLIC READ"}, "storage": {"p.appspot.com": "locked"}}]}
+        by_sev = {f["severity"]: f["title"] for f in cloud.findings(data)}
+        self.assertIn("world-readable", by_sev["HIGH"])
+        titles = " ".join(f["title"] for f in cloud.findings(data))
+        self.assertIn("Federated sign-in via adfs.example.com", titles)
+
+
+class Takeover(unittest.TestCase):
+    def test_nxdomain_on_claimable_service(self):
+        verdict = checks.verify_takeover("old.example.com", {"target": "gone.azurewebsites.net", "dangling": True})
+        self.assertEqual(verdict["verdict"], "likely")
+
+    def test_fingerprint_match_and_miss(self):
+        class FakeRaw:
+            def __init__(self, body):
+                self.body = body
+
+            def read(self, *_a, **_k):
+                return self.body
+
+        def fake_get(body):
+            return lambda *a, **k: mock.Mock(raw=FakeRaw(body), close=lambda: None)
+
+        info = {"target": "acme.github.io"}
+        with mock.patch.object(checks, "resolve_host_ips", lambda h, t: ["185.199.108.153"]), \
+             mock.patch("requests.get", fake_get(b"<h1>There isn't a GitHub Pages site here.</h1>")):
+            self.assertEqual(checks.verify_takeover("docs.example.com", info)["verdict"], "fingerprint")
+        with mock.patch.object(checks, "resolve_host_ips", lambda h, t: ["185.199.108.153"]), \
+             mock.patch("requests.get", fake_get(b"<h1>Welcome</h1>")):
+            self.assertEqual(checks.verify_takeover("docs.example.com", info)["verdict"], "not vulnerable")
+        with mock.patch.object(checks, "resolve_host_ips", lambda h, t: ["127.0.0.1"]):
+            self.assertEqual(checks.verify_takeover("docs.example.com", info)["verdict"], "not checked")
+
+
+class WebExtras(unittest.TestCase):
+    def test_murmur3_matches_mmh3_reference_values(self):
+        self.assertEqual(web_extras.murmur3_32(b"foo"), -156908512)
+        self.assertEqual(web_extras.murmur3_32(b"hello"), 613153351)
+        self.assertEqual(web_extras.murmur3_32(b"Hello, world!"), -1070186941)
+
+    def test_security_txt(self):
+        info = web_extras.parse_security_txt("Contact: mailto:security@example.com\nPolicy: https://hackerone.com/example\n"
+                                             "Expires: 2001-01-01T00:00:00Z\n# comment: ignored\n")
+        self.assertEqual(info["contact"], ["mailto:security@example.com"])
+        self.assertEqual(info["bug_bounty"], ["hackerone.com"])
+        self.assertTrue(info["expired"])
+
+    def test_robots_and_sitemap(self):
+        robots = web_extras.parse_robots("User-agent: *\nDisallow: /admin/\nDisallow: /blog\nDisallow: /admin/\nSitemap: https://example.com/s.xml")
+        self.assertEqual((robots["disallow_count"], robots["interesting"], robots["sitemaps"]), (2, ["/admin/"], ["https://example.com/s.xml"]))
+        sitemap = web_extras.parse_sitemap("<urlset><url><loc>https://shop.example.com/a</loc></url><url><loc>https://other.org/</loc></url></urlset>", "example.com")
+        self.assertEqual((sitemap["urls"], sitemap["hosts"]), (2, ["shop.example.com"]))
+
+
+class Netblocks(unittest.TestCase):
+    def test_spf_ranges_follow_only_same_domain_includes(self):
+        table = {("example.com", "TXT"): ['"v=spf1 ip4:192.0.2.0/24 include:_spf.example.com include:_spf.google.com -all"'],
+                 ("_spf.example.com", "TXT"): ['"v=spf1 ip4:198.51.100.7 ip6:2001:db8::/48 -all"'],
+                 ("_spf.google.com", "TXT"): ['"v=spf1 ip4:203.0.113.0/24 -all"']}
+        with mock.patch.object(email_security, "query", fake_query_factory(table)):
+            cidrs = [r["cidr"] for r in netblocks.spf_ranges(None, "example.com")]
+        self.assertEqual(cidrs, ["192.0.2.0/24", "198.51.100.7/32", "2001:db8::/48"])
+
+    def test_ptr_sweep_prefers_small_ranges(self):
+        seen = []
+
+        def fake_query(_r, name, rtype):
+            seen.append(name)
+            return QueryResult(name, rtype, "OK", records=["host.example.com."])
+
+        ranges = [{"cidr": "10.0.0.0/24", "source": "x"}, {"cidr": "192.0.2.8/30", "source": "spf"}]
+        with mock.patch.object(netblocks, "query", fake_query):
+            data = netblocks.ptr_sweep(None, ranges, limit=3, threads=1)
+        self.assertEqual(data["swept"], 3)
+        self.assertTrue(seen[0].startswith("9.2.0.192"))  # the /30 is swept before the /24
+
+
+class History(unittest.TestCase):
+    def test_diff_compares_only_common_types_and_modules(self):
+        old = {"started": "2026-01-01", "records": {"A": {"records": ["1.1.1.1"]}, "CERT": {"records": ["x"]}},
+               "subdomains": {"subdomains": ["a.example.com"]}, "email": {}, "findings": [{"severity": "LOW", "title": "t"}]}
+        new = {"started": "2026-02-01", "records": {"A": {"records": ["2.2.2.2"]}},
+               "subdomains": {"subdomains": ["a.example.com", "b.example.com"]}, "findings": []}
+        changes = history.diff(old, new)["changes"]
+        self.assertEqual(changes["A records"], {"added": ["2.2.2.2"], "removed": ["1.1.1.1"]})
+        self.assertEqual(changes["subdomains"]["added"], ["b.example.com"])
+        self.assertNotIn("CERT records", changes)
+        self.assertNotIn("findings", changes)  # different module sets
+
+    def test_save_is_private_and_latest_reads_it_back(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            path = history.save(Path(tmp), {"target": "example.com", "started": "x"})
+            self.assertEqual(oct(path.stat().st_mode)[-3:], "600")
+            self.assertEqual(history.latest(Path(tmp), "example.com")[1]["started"], "x")
 
 
 class HtmlReport(unittest.TestCase):

@@ -208,8 +208,12 @@ def _subdomains(data: dict[str, Any], tid: str) -> str:
 
 def _bruteforce(data: dict[str, Any]) -> str:
     note = f'<p class="warn">Wildcard {e(", ".join(data["wildcard_ips"]))}: {data["filtered_wildcard"]} hits filtered</p>' if data.get("wildcard_ips") else ""
-    return note + table(["Host", "Address", "CNAME"], [[f'<span class="mono">{e(h)}</span>', e(", ".join(i["a"])), e(i.get("cname", ""))]
-                                                     for h, i in sorted(data["found"].items())])
+    if data.get("wildcard_parents"):
+        note += f'<p class="warn">Wildcard sub-zones: {e(", ".join(data["wildcard_parents"]))}</p>'
+    rows = [[f'<span class="mono">{e(h)}</span>', e(", ".join(i["a"])), e(i.get("cname", "")), "apex"] for h, i in sorted(data["found"].items())]
+    rows += [[f'<span class="mono">{e(h)}</span>', e(", ".join(i["a"])), e(i.get("cname", "")), e(i["parent"])]
+             for h, i in sorted((data.get("recursive") or {}).items())]
+    return note + table(["Host", "Address", "CNAME", "Found under"], rows)
 
 
 def _ipintel(data: dict[str, Any], tid: str) -> str:
@@ -265,6 +269,8 @@ def _http(data: dict[str, Any], tid: str) -> str:
     out = table(["Host", "Status", "Title", "Technologies", "Headers", "TLS", "CSP / cookies"], rows, tid, True)
     if data.get("new_names_from_certs"):
         out += "<h3>New names found in TLS certificates</h3>" + chips(data["new_names_from_certs"])
+    if data.get("extras"):
+        out += _extras(data["extras"])
     return out
 
 
@@ -282,17 +288,135 @@ def _checks(data: dict[str, Any]) -> str:
     if data.get("reverse_dns"):
         out += "<h3>Reverse DNS</h3>" + table(["IP", "PTR"], [[f'<span class="mono">{e(ip)}</span>', e(", ".join(p) or "-")] for ip, p in data["reverse_dns"].items()])
     if data.get("cname_targets"):
-        out += "<h3>CNAME targets</h3>" + table(["Host", "Target", "Status", "Hint"], [
+        out += "<h3>CNAME targets</h3>" + table(["Host", "Target", "Status", "Takeover check", "Hint"], [
             [e(h), f'<span class="mono">{e(i["target"])}</span>', '<span class="bad">NXDOMAIN (dangling)</span>' if i.get("dangling") else e(i.get("target_status", "")),
-             e(i.get("service_hint", ""))] for h, i in data["cname_targets"].items()])
+             (f'<span class="{"bad" if (i.get("takeover") or {}).get("verdict") in ("likely", "fingerprint") else "warn" if (i.get("takeover") or {}).get("verdict") == "edge case" else "muted"}">'
+              f'{e((i.get("takeover") or {}).get("verdict", "-"))}</span>'), e(i.get("service_hint", ""))] for h, i in data["cname_targets"].items()])
     return out
 
 
-SECTIONS = [  # key, anchor, title, renderer
-    ("records", "records", "DNS records"), ("intel", "intel", "Infrastructure & services"), ("whois", "whois", "Registration"),
-    ("email", "email", "Email security"), ("propagation", "propagation", "Propagation"), ("zone_transfer", "axfr", "Zone transfer (AXFR)"),
-    ("subdomains", "subdomains", "Subdomains"), ("bruteforce", "bruteforce", "Brute force"), ("ips", "ips", "IP addresses & hosting"),
-    ("http", "http", "Web services"), ("checks", "checks", "DNS posture"),
+def _srv(data: dict[str, Any]) -> str:
+    out = ""
+    def targets(records: list[dict[str, Any]]) -> str:
+        return ", ".join(f"{r['target']}:{r['port']}" for r in records)
+
+    if data.get("srv"):
+        out += "<h3>SRV services</h3>" + table(["Name", "Service", "Targets"], [
+            [f'<span class="mono">{e(i["name"])}</span>', e(i["service"]), f'<span class="mono">{e(targets(i["records"]))}</span>']
+            for i in data["srv"]])
+    if data.get("hosts"):
+        out += "<h3>Well-known hosts</h3>" + table(["Host", "Meaning", "CNAME / address"], [
+            [f'<span class="mono">{e(i["name"])}</span>', e(i["meaning"]), f'<span class="mono muted">{e(i.get("cname") or ", ".join(i.get("a", [])))}</span>']
+            for i in data["hosts"]])
+    if data.get("txt"):
+        out += "<h3>Well-known TXT names</h3>" + table(["Name", "Meaning", "Values"], [
+            [f'<span class="mono">{e(i["name"])}</span>', e(i["meaning"]), f'<span class="mono muted">{"<br>".join(e(v) for v in i["values"][:3])}</span>']
+            for i in data["txt"]])
+    return out or '<p class="muted">No SRV service or well-known name published.</p>'
+
+
+def _cloud(data: dict[str, Any]) -> str:
+    ms = data.get("microsoft") or {}
+    if ms.get("namespace") in ("Managed", "Federated"):
+        out = kv([("Microsoft 365", f'<b>{e(ms["namespace"])} tenant</b>'), ("Tenant ID", f'<span class="mono">{e(ms.get("tenant_id", "?"))}</span>'),
+                  ("Region", e(ms.get("tenant_region") or "?")), ("Brand name", e(ms.get("brand") or "-")),
+                  ("Federation", f'<span class="warn mono">{e(ms["federation_url"])}</span>' if ms.get("federation_url") else "-")])
+    else:
+        out = f'<p class="muted">Microsoft 365: {e(ms.get("error") or "domain not registered in Entra ID")}</p>'
+    if data.get("saas"):
+        out += f'<h3>Probable SaaS tenants (brand guess: {e(", ".join(data.get("brands", [])))})</h3>' + table(
+            ["Platform", "Tenant", "Meaning", "Check"],
+            [[e(i["platform"]), f'<span class="mono">{e(i["url"])}</span>', e(i["meaning"]), e(i["method"] + (" · " + i["unconfirmed"] if i.get("unconfirmed") else ""))]
+             for i in data["saas"]])
+    for fb in data.get("firebase", []):
+        rows = [[f'<span class="mono">{e(k)}</span>', f'<span class="{"bad" if "PUBLIC" in v else "ok" if v == "locked" else "muted"}">{e(v)}</span>']
+                for k, v in {**fb["database"], **fb["storage"]}.items()]
+        out += f'<h3>Firebase project {e(fb["project"])}</h3>' + table(["Resource", "State"], rows)
+    return out
+
+
+def _zone_walk(data: dict[str, Any]) -> str:
+    names = data.get("names", {})
+    if not names:
+        return f'<p class="muted">{e(data.get("note") or data.get("error") or "Zone is not signed: nothing to walk.")}</p>'
+    resolved = data.get("resolved", {})
+    head = f'<p class="bad">{len(names)} names enumerated through the NSEC chain ({"complete" if data.get("complete") else e(data.get("note") or "partial")}).</p>'
+    rows = [[f'<span class="mono">{e(n)}</span>', chips([t for t in types if t not in ("NSEC", "RRSIG")]), f'<span class="mono muted">{e(", ".join(resolved.get(n, [])))}</span>']
+            for n, types in names.items()]
+    return head + table(["Name", "Types", "Address"], rows, "walk-table", True)
+
+
+def _permutations(data: dict[str, Any]) -> str:
+    notes = f'<p class="muted">{data["generated"]} permutations generated, {data["tried"]} names resolved.</p>'
+    rows = [[f'<span class="mono">{e(h)}</span>', f'<span class="mono">{e(", ".join(i.get("a", [])))}</span>', e(i.get("cname", ""))]
+            for h, i in sorted(data.get("found", {}).items())]
+    return notes + table(["Host", "Address", "CNAME"], rows)
+
+
+def _netblocks(data: dict[str, Any]) -> str:
+    out = table(["CIDR", "Source", "Owner"], [[f'<span class="mono">{e(r["cidr"])}</span>', e(r["source"]), e(r.get("owner", ""))]
+                                              for r in data.get("ranges", [])])
+    ptr = data.get("ptr", {})
+    if ptr:
+        in_domain = set(data.get("hosts_in_domain", []))
+        by_name: dict[str, list[str]] = {}
+        for ip, names in ptr.items():
+            for name in names:
+                by_name.setdefault(name, []).append(ip)
+        rows = [[f'<span class="mono">{"<b>" if n in in_domain else ""}{e(n)}{"</b>" if n in in_domain else ""}</span>',
+                 f'<span class="mono">{e(ips[0] if len(ips) == 1 else f"{ips[0]} … {ips[-1]} ({len(ips)} IPs)")}</span>']
+                for n, ips in sorted(by_name.items(), key=lambda kv: (kv[0] not in in_domain, kv[0]))]
+        out += (f'<h3>Reverse DNS sweep ({data.get("swept", 0)} IPs swept, {len(ptr)} answered, {len(by_name)} names)</h3>'
+                + table(["PTR name", "IPs"], rows, "ptr-table", True))
+    return out
+
+
+def _diff(data: dict[str, Any]) -> str:
+    if not data.get("previous_scan"):
+        return '<p class="muted">No previous scan: this one becomes the baseline.</p>'
+    changes = data.get("changes", {})
+    if not changes:
+        return f'<p class="ok">Nothing changed since {e(str(data["previous_scan"])[:19])}.</p>'
+    rows = []
+    for key, change in changes.items():
+        for sign, items, cls in (("+", change["added"], "ok"), ("-", change["removed"], "bad")):
+            if items:
+                rows.append([e(key), f'<span class="{cls}">{sign}{len(items)}</span>', "<br>".join(f'<span class="mono">{e(i)}</span>' for i in items[:50])])
+    return f'<p class="muted">Compared with the scan of {e(str(data["previous_scan"])[:19])} UTC.</p>' + table(["What", "Change", "Items"], rows)
+
+
+def _extras(data: dict[str, Any]) -> str:
+    rows = []
+    for row in data.get("origins", []):
+        if not any(row.get(k) for k in ("security_txt", "robots", "sitemap", "favicon", "favicon_declared")):
+            continue
+        sec = row.get("security_txt") or {}
+        sec_cell = ("<br>".join(e(c) for c in sec.get("contact", [])[:2]) + (f'<br>{chips(sec["bug_bounty"])}' if sec.get("bug_bounty") else "")
+                    + ('<br><span class="bad">expired</span>' if sec.get("expired") else "")) if sec else '<span class="muted">-</span>'
+        robots = row.get("robots") or {}
+        robots_cell = (f'{robots["disallow_count"]} disallow' + (f'<br><span class="warn mono">{e(", ".join(robots["interesting"][:12]))}</span>' if robots.get("interesting") else "")) if robots else '<span class="muted">-</span>'
+        sitemap = row.get("sitemap") or {}
+        sitemap_cell = f'{sitemap["urls"]} URLs' if sitemap else '<span class="muted">-</span>'
+        hashes = [str(row[k]["hash"]) for k in ("favicon", "favicon_declared") if row.get(k)]
+        fav_cell = f'<span class="mono">{e(" / ".join(hashes))}</span>' if hashes else '<span class="muted">-</span>'
+        rows.append([f'<span class="mono">{e(row["origin"])}</span>', sec_cell, robots_cell, sitemap_cell, fav_cell])
+    out = "<h3>Origin files</h3>" + table(["Origin", "security.txt", "robots.txt", "Sitemap", "Favicon hash"], rows)
+    if data.get("favicon_groups"):
+        out += "<h3>Favicon pivots</h3>" + table(["Shodan", "FOFA", "Origins"], [
+            [f'<span class="mono">{e(g["shodan"])}</span>', f'<span class="mono">{e(g["fofa"])}</span>', e(", ".join(g["origins"]))] for g in data["favicon_groups"]])
+    if data.get("new_hosts"):
+        out += "<h3>New names in sitemaps</h3>" + chips(data["new_hosts"])
+    return out
+
+
+SECTIONS = [  # key, anchor, title
+    ("diff", "diff", "Changes since last scan"), ("records", "records", "DNS records"), ("intel", "intel", "Infrastructure & services"),
+    ("whois", "whois", "Registration"), ("email", "email", "Email security"), ("srv", "srv", "SRV & well-known names"),
+    ("cloud", "cloud", "Cloud tenants & SaaS"), ("propagation", "propagation", "Propagation"),
+    ("zone_transfer", "axfr", "Zone transfer (AXFR)"), ("zone_walk", "zonewalk", "NSEC zone walking"),
+    ("subdomains", "subdomains", "Subdomains"), ("bruteforce", "bruteforce", "Brute force"),
+    ("permutations", "permutations", "Permutations"), ("ips", "ips", "IP addresses & hosting"),
+    ("netblocks", "netblocks", "Organisation netblocks"), ("http", "http", "Web services"), ("checks", "checks", "DNS posture"),
 ]
 
 
@@ -309,7 +433,8 @@ def _target(result: dict[str, Any], index: int) -> str:
              f'<div class="stats">{stats}</div>', card(f"{prefix}findings", "Findings", f"{len(findings)} total",
                                                          f'<div class="sevbar">{sevbar}</div>' + table(["Severity", "Finding", "Detail"], frows, f"{prefix}ftable", True))]
     renderers = {"records": _records, "intel": _intel, "whois": _whois, "email": _email, "propagation": _propagation,
-                 "zone_transfer": _axfr, "bruteforce": _bruteforce, "checks": _checks}
+                 "zone_transfer": _axfr, "bruteforce": _bruteforce, "checks": _checks, "srv": _srv, "cloud": _cloud,
+                 "zone_walk": _zone_walk, "permutations": _permutations, "netblocks": _netblocks, "diff": _diff}
     for key, anchor, title in SECTIONS:
         if key not in result:
             continue

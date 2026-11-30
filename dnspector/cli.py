@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import re
 import sys
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -11,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from dnspector import __version__, output
-from dnspector import (bruteforce, checks, email_security, html_report, http_probe, intel, ipintel, propagation,
-                       records, subdomains, whois_lookup, zone_transfer)
+from dnspector import (bruteforce, checks, cloud, email_security, history, html_report, http_probe, intel, ipintel,
+                       netblocks, permutations, propagation, records, subdomains, web_extras, wellknown, whois_lookup,
+                       zone_transfer, zone_walk)
 from dnspector.resolver import ResolverError, build_resolver, normalize_domain, query
 from dnspector.term import Terminal
 
@@ -45,23 +47,36 @@ def build_parser() -> argparse.ArgumentParser:
     modules.add_argument("-w", "--whois", action="store_true", help="registration data (RDAP, WHOIS fallback)")
     modules.add_argument("-e", "--email", action="store_true", help="SPF / DMARC / DKIM / MTA-STS analysis")
     modules.add_argument("-c", "--checks", action="store_true",
-                         help="wildcard, DNSSEC, nameserver health, open recursion, CNAME takeover hints")
+                         help="wildcard, DNSSEC, nameserver health, open recursion, CNAME takeover detection and confirmation")
     modules.add_argument("-p", "--propagation", action="store_true", help="compare answers from 15 public resolvers")
     modules.add_argument("-zt", "--zone-transfer", action="store_true", help="AXFR against every nameserver")
+    modules.add_argument("-zw", "--zone-walk", action="store_true", help="DNSSEC NSEC zone walking (lists every name of NSEC-signed zones)")
+    modules.add_argument("-s", "--srv", action="store_true", help="SRV services and well-known names (AD, VoIP, Microsoft 365, Intune...)")
+    modules.add_argument("-C", "--cloud", action="store_true", help="Microsoft 365 / Entra tenant, SaaS tenants, Firebase exposure")
     modules.add_argument("-sd", "--subdomain", action="store_true", help="passive subdomain enumeration")
-    modules.add_argument("-b", "--bruteforce", action="store_true", help="active subdomain brute force")
+    modules.add_argument("-b", "--bruteforce", action="store_true",
+                         help="wordlist brute force, at the apex and under discovered sub-zones (never part of -a or -A)")
+    modules.add_argument("-P", "--permutations", action="store_true",
+                         help="permutations of names already discovered (dev/prod swaps, numbers, prefixes)")
+    modules.add_argument("-N", "--netblocks", action="store_true", help="netblocks owned by the organisation + PTR sweep")
     modules.add_argument("-i", "--ip-intel", action="store_true",
                          help="ASN/org/country per IP, CDN vs origin, open ports from Shodan InternetDB")
     modules.add_argument("-H", "--http", action="store_true",
                          help="probe web services: status, title, tech/WAF, headers, CSP, cookies, TLS certificate")
     modules.add_argument("-a", "--all", action="store_true",
-                         help="every module except brute force (-r all -w -e -c -p -zt -sd --resolve -i -H)")
+                         help="every light module (-r all -w -e -c -p -zt -zw -s -C -sd --resolve -i -H)")
+    modules.add_argument("-A", "--aggressive", action="store_true",
+                         help="-a plus -P and -N; brute force stays separate (add -b explicitly)")
 
     tuning = parser.add_argument_group("tuning")
     tuning.add_argument("--resolve", action="store_true", help="resolve passive subdomains and check their CNAMEs (implies -sd)")
     tuning.add_argument("-W", "--wordlist", metavar="FILE", help="wordlist for -b (default: built-in ~200 words)")
     tuning.add_argument("--dkim-selectors", metavar="LIST", help="comma-separated DKIM selectors to try in addition to the defaults")
     tuning.add_argument("--http-limit", type=int, default=100, metavar="N", help="max hosts probed by -H (default: 100)")
+    tuning.add_argument("--perm-limit", type=int, default=4000, metavar="N", help="max permutations resolved by -P (default: 4000)")
+    tuning.add_argument("--walk-limit", type=int, default=2000, metavar="N", help="max names collected by -zw (default: 2000)")
+    tuning.add_argument("--ptr-limit", type=int, default=1024, metavar="N", help="max IPs reverse-resolved by -N (default: 1024)")
+    tuning.add_argument("--no-verify-takeover", action="store_true", help="in -c, do not fetch pages to confirm takeover fingerprints")
     tuning.add_argument("--no-internetdb", action="store_true", help="do not query Shodan InternetDB in -i")
     tuning.add_argument("-T", "--threads", type=int, default=20, help="worker threads (default: 20)")
     tuning.add_argument("--rate", type=float, default=0.0, help="max DNS queries/second for brute force (0 = unlimited)")
@@ -76,6 +91,9 @@ def build_parser() -> argparse.ArgumentParser:
     out.add_argument("--no-banner", action="store_true", help="do not print the banner")
     out.add_argument("-q", "--quiet", action="store_true", help="no banner and no progress spinner")
     out.add_argument("-v", "--verbose", action="store_true", help="show everything: full dumps, unresolved and dead hosts")
+    out.add_argument("--save", action="store_true", help="save the scan in the history (see --state-dir)")
+    out.add_argument("--diff", action="store_true", help="show what changed since the last saved scan, then save this one")
+    out.add_argument("--state-dir", metavar="DIR", help=f"scan history folder (default: {history.default_state_dir()})")
     out.add_argument("-V", "--version", action="version", version=f"DNSpector {__version__}")
     return parser
 
@@ -112,14 +130,19 @@ def collect_targets(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
 
 def apply_defaults(args: argparse.Namespace) -> None:
+    if args.aggressive:  # brute force is deliberately left out: it only runs with an explicit -b
+        args.all = True
+        args.permutations = args.netblocks = True
     if args.all:
         args.records = args.records if args.records else ["all"]
-        for flag in ("whois", "email", "checks", "propagation", "zone_transfer", "subdomain", "resolve", "ip_intel", "http"):
+        for flag in ("whois", "email", "checks", "propagation", "zone_transfer", "zone_walk", "srv", "cloud",
+                     "subdomain", "resolve", "ip_intel", "http"):
             setattr(args, flag, True)
     if args.resolve:
         args.subdomain = True
-    selected = any((args.records is not None, args.whois, args.email, args.checks, args.propagation,
-                    args.zone_transfer, args.subdomain, args.bruteforce, args.ip_intel, args.http))
+    selected = any((args.records is not None, args.whois, args.email, args.checks, args.propagation, args.zone_transfer,
+                    args.zone_walk, args.srv, args.cloud, args.subdomain, args.bruteforce, args.permutations,
+                    args.netblocks, args.ip_intel, args.http))
     if not selected:
         args.records = []
 
@@ -150,14 +173,44 @@ def collect_hosts(resolver, domain: str, result: dict[str, Any]) -> tuple[dict[s
     for host, info in (resolved or {}).items():
         if not info.get("wildcard") and (info.get("a") or info.get("aaaa")):
             add(host, info.get("a", []) + info.get("aaaa", []), info.get("cname"))
-    for host, info in ((result.get("bruteforce") or {}).get("found") or {}).items():
+    brute = result.get("bruteforce") or {}
+    for host, info in {**(brute.get("found") or {}), **(brute.get("recursive") or {})}.items():
         add(host, info.get("a", []), info.get("cname"))
+    for host, info in ((result.get("permutations") or {}).get("found") or {}).items():
+        add(host, info.get("a", []), info.get("cname"))
+    for host, ips in ((result.get("zone_walk") or {}).get("resolved") or {}).items():
+        add(host, ips)
+    for item in (result.get("srv") or {}).get("hosts", []):
+        if item.get("a"):
+            add(item["name"], item["a"], item.get("cname"))
     for axfr in result.get("zone_transfer") or []:
         for line in axfr.get("records", []):
             parts = line.split()
             if len(parts) >= 5 and parts[3] in ("A", "AAAA") and parts[0].rstrip(".").endswith(domain):
                 add(parts[0], [parts[4]])
     return {h: ips for h, ips in hosts.items() if ips}, cnames
+
+
+def firebase_projects(resolver, domain: str, result: dict[str, Any]) -> list[str]:
+    texts = (result.get("records") or {}).get("TXT", {}).get("records")
+    if texts is None:
+        texts = query(resolver, domain, "TXT").records
+    return sorted({p.lower() for p in re.findall(r"firebase=([a-z0-9-]{4,})", " ".join(texts), re.I)})
+
+
+def known_names(domain: str, result: dict[str, Any]) -> set[str]:
+    """Every hostname discovered so far (used as seeds for permutations)."""
+    names: set[str] = set()
+    subs = result.get("subdomains") or {}
+    resolved = subs.get("resolved")
+    names |= {h for h, i in resolved.items() if not i.get("wildcard")} if resolved else set(subs.get("subdomains", []))
+    names |= set(((result.get("bruteforce") or {}).get("found") or {}))
+    names |= set(((result.get("bruteforce") or {}).get("recursive") or {}))
+    names |= set(((result.get("zone_walk") or {}).get("names") or {}))
+    names |= {i["name"] for i in (result.get("srv") or {}).get("hosts", [])}
+    for axfr in result.get("zone_transfer") or []:
+        names |= {line.split()[0].rstrip(".").lower() for line in axfr.get("records", []) if line.split()}
+    return {n for n in names if n.endswith("." + domain) and not n.split(".")[0].startswith(("_", "*"))}
 
 
 def finding_dicts(items) -> list[dict[str, str]]:
@@ -233,6 +286,21 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         if show:
             term.intel(result["intel"])
 
+    if exists and args.srv:
+        with status("checking SRV records and well-known names"):
+            result["srv"] = wellknown.discover(resolver, domain, threads=min(args.threads, 16))
+        findings.extend(wellknown.findings(result["srv"]))
+        if show:
+            term.srv(result["srv"])
+
+    if exists and args.cloud:
+        projects = firebase_projects(resolver, domain, result)
+        with status("checking Microsoft 365 / Entra and SaaS tenants"):
+            result["cloud"] = cloud.discover(resolver, domain, projects, timeout=min(args.http_timeout, 10.0))
+        findings.extend(cloud.findings(result["cloud"]))
+        if show:
+            term.cloud(result["cloud"])
+
     if exists and args.propagation:
         with status("querying public resolvers"):
             result["propagation"] = propagation.check(domain, timeout=max(3.0, min(args.timeout, 5.0)))
@@ -253,6 +321,14 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         if show:
             term.zone_transfer(result["zone_transfer"])
 
+    if exists and args.zone_walk:
+        with status("walking the NSEC chain"):
+            result["zone_walk"] = zone_walk.walk(resolver, domain, max_names=args.walk_limit, timeout=args.timeout,
+                                                 threads=args.threads)
+        findings.extend(zone_walk.findings(result["zone_walk"]))
+        if show:
+            term.zone_walk(result["zone_walk"])
+
     discovered_cnames: dict[str, str] = zone_transfer.leaked_hosts(axfr, domain) if axfr else {}
     if exists and args.subdomain:
         with status("querying passive sources"):
@@ -260,6 +336,9 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         leaked = zone_transfer.leaked_names(axfr, domain) if axfr else set()
         if leaked:
             sub_report.add("axfr", leaked)
+        walked = {n for n in (result.get("zone_walk") or {}).get("names", {}) if not n.split(".")[0].startswith("_")}
+        if walked:
+            sub_report.add("nsec", walked)
         if args.resolve:
             with status(f"resolving {len(sub_report.subdomains)} hosts"):
                 wildcard_ips = bruteforce.detect_wildcard(resolver, domain)
@@ -288,12 +367,36 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
                     if live is not None and hasattr(live, "update") and (done % 25 == 0 or done == total):
                         live.update(f"[cyan]brute forcing {done}/{total}")
                 bf = bruteforce.bruteforce(resolver, domain, words, threads=args.threads, rate=args.rate, progress=progress)
+            seeds = known_names(domain, result) | set(bf.found)
+            if bruteforce.parent_zones(seeds, domain):
+                with status("brute forcing discovered sub-zones"):
+                    bruteforce.recursive_bruteforce(resolver, bf, seeds, threads=args.threads, rate=args.rate)
             result["bruteforce"] = bf.to_dict()
-            discovered_cnames.update({h: i["cname"] for h, i in bf.found.items() if "cname" in i})
+            discovered_cnames.update({h: i["cname"] for h, i in {**bf.found, **bf.recursive}.items() if "cname" in i})
             if show:
                 term.bruteforce(result["bruteforce"])
 
-    if exists and (args.ip_intel or args.http):
+    if exists and args.permutations:
+        seeds = known_names(domain, result)
+        if not seeds:
+            if show:
+                term.warn("-P needs known names: combine it with -sd, -b, -zt or -zw")
+        else:
+            with status(f"permuting {len(seeds)} known names") as live:
+                def perm_progress(done: int, total: int) -> None:
+                    if live is not None and hasattr(live, "update") and (done % 50 == 0 or done == total):
+                        live.update(f"[cyan]resolving permutations {done}/{total}")
+                result["permutations"] = permutations.run(resolver, domain, seeds, threads=args.threads, rate=args.rate,
+                                                          limit=args.perm_limit, progress=perm_progress)
+            perm = result["permutations"]
+            discovered_cnames.update({h: i["cname"] for h, i in perm["found"].items() if "cname" in i})
+            if perm["found"]:
+                findings.append({"severity": "INFO", "title": f"{len(perm['found'])} hidden host(s) found by permutations",
+                                 "detail": ", ".join(list(perm["found"])[:8])})
+            if show:
+                term.permutations(perm)
+
+    if exists and (args.ip_intel or args.http or args.netblocks):
         host_ips, host_cnames = collect_hosts(resolver, domain, result)
     if exists and args.ip_intel:
         ip_hosts: dict[str, set[str]] = {}
@@ -308,6 +411,22 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         if show:
             term.ipintel(result["ips"])
 
+    if exists and args.netblocks:
+        rows = (result.get("ips") or {}).get("ips")
+        if rows is None:
+            ip_map: dict[str, set[str]] = {}
+            for host, ips in host_ips.items():
+                for ip in ips:
+                    ip_map.setdefault(ip, set()).add(host)
+            with status("looking up ASNs"):
+                rows = ipintel.enrich(ip_map, host_cnames, use_internetdb=False, threads=min(args.threads, 10))["ips"]
+        with status("finding the organisation's netblocks and sweeping PTR records"):
+            result["netblocks"] = netblocks.run(resolver, domain, cloud.brand_candidates(domain), rows,
+                                                limit=args.ptr_limit, threads=args.threads, timeout=args.http_timeout)
+        findings.extend(netblocks.findings(result["netblocks"]))
+        if show:
+            term.netblocks(result["netblocks"])
+
     if exists and args.http:
         # Never probe names pointing at loopback/private space: a hostile zone could aim the scanner at your own network.
         routable = {h for h, ips in host_ips.items() if all(ipaddress.ip_address(ip).is_global for ip in ips)}
@@ -318,12 +437,14 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
                                                   timeout=min(args.http_timeout, 10.0), limit=args.http_limit)
         result["http"]["skipped_private"] = skipped_private
         findings.extend(http_probe.findings(result["http"]))
+        findings.extend(web_extras.findings(result["http"].get("extras") or {}, domain))
         if show:
             term.http(result["http"])
 
     if exists and args.checks:
         with status("checking DNS posture"):
-            chk = checks.run_checks(resolver, domain, timeout=args.timeout, extra_cnames=discovered_cnames)
+            chk = checks.run_checks(resolver, domain, timeout=args.timeout, extra_cnames=discovered_cnames,
+                                    verify_takeovers=not args.no_verify_takeover)
         result["checks"] = chk.to_dict()
         findings.extend(finding_dicts(chk.findings))
         if show:
@@ -335,10 +456,25 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         if key not in unique or SEVERITY_ORDER.get(finding["severity"], 9) < SEVERITY_ORDER.get(unique[key]["severity"], 9):
             unique[key] = finding
     result["findings"] = sorted(unique.values(), key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else history.default_state_dir()
+    if args.diff:
+        previous = history.latest(state_dir, domain)
+        if previous is None:
+            result["diff"] = {"previous_scan": None, "changes": {}, "compared": []}
+        else:
+            result["diff"] = history.diff(previous[1], result)
+            result["findings"] = sorted(result["findings"] + history.findings(result["diff"]),
+                                        key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
+        if show:
+            term.diff(result["diff"])
     result["stats"] = compute_stats(result)
     result["finished"] = datetime.now(timezone.utc).isoformat()
     if show:
         term.summary(result)
+    if args.save or args.diff:
+        saved = history.save(state_dir, result)
+        if show:
+            term.console.print(f"[dim]scan saved to {saved}[/]")
     return result
 
 
@@ -352,8 +488,16 @@ def compute_stats(result: dict[str, Any]) -> dict[str, int]:
         stats["subdomains"] = result["subdomains"]["count"]
         if result["subdomains"].get("resolved"):
             stats["resolving"] = sum(1 for i in result["subdomains"]["resolved"].values() if not i.get("wildcard"))
+    if "bruteforce" in result:
+        stats["via brute force"] = len(result["bruteforce"]["found"]) + len(result["bruteforce"].get("recursive", {}))
+    if "permutations" in result:
+        stats["via permutations"] = len(result["permutations"]["found"])
+    if "zone_walk" in result and result["zone_walk"].get("names"):
+        stats["zone walk names"] = len(result["zone_walk"]["names"])
     if "ips" in result:
         stats["unique IPs"] = len(result["ips"].get("ips", []))
+    if "netblocks" in result:
+        stats["netblocks"] = len(result["netblocks"].get("ranges", []))
     if "http" in result:
         stats["web services"] = result["http"].get("alive", 0)
     stats["findings"] = sum(1 for f in result.get("findings", []) if f["severity"] != "INFO")

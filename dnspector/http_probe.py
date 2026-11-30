@@ -13,7 +13,9 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.1"
+from dnspector import web_extras
+
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.2"
 MAX_BODY = 200_000
 MAX_HOPS = 6
 
@@ -293,6 +295,11 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
         "offsite_redirect": final_host not in (host, f"www.{host}") and not final_host.endswith("." + domain)
                             and final_host != domain,
     })
+    icon_tag = re.search(r"<link[^>]+rel=[\"'][^\"']*icon[^\"']*[\"'][^>]*>", body, re.I)
+    if icon_tag:
+        href = re.search(r"href=[\"']([^\"']+)", icon_tag.group(0))
+        if href and not href.group(1).startswith("data:"):
+            result["icon"] = urljoin(final_url, href.group(1))
     result["grade"], result["headers"] = grade(headers, https)
     if "content-security-policy" in headers:
         result["csp"] = headers["content-security-policy"][:2000]
@@ -316,7 +323,8 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
     return result
 
 
-def probe_all(hosts: list[str], domain: str, threads: int = 20, timeout: float = 8.0, limit: int = 100) -> dict[str, Any]:
+def probe_all(hosts: list[str], domain: str, threads: int = 20, timeout: float = 8.0, limit: int = 100,
+              extras: bool = True) -> dict[str, Any]:
     try:
         from urllib3.exceptions import InsecureRequestWarning
 
@@ -336,8 +344,19 @@ def probe_all(hosts: list[str], domain: str, threads: int = 20, timeout: float =
                         if (san == domain or san.endswith("." + domain)) and san.lstrip("*.") not in known
                         and san.lstrip("*.") != domain})
     alive = [r for r in rows if "status" in r]
-    return {"hosts": rows, "probed": len(selected), "skipped": max(0, len(hosts) - limit), "alive": len(alive),
+    data = {"hosts": rows, "probed": len(selected), "skipped": max(0, len(hosts) - limit), "alive": len(alive),
             "new_names_from_certs": new_names}
+    if extras:
+        origins: dict[str, str | None] = {}
+        for r in alive:
+            parts = urlsplit(r["url"])
+            final_host = parts.hostname or ""
+            if final_host == domain or final_host.endswith("." + domain):
+                origins.setdefault(f"{parts.scheme}://{final_host}", r.get("icon"))
+        if origins:
+            data["extras"] = web_extras.collect(origins, domain, session, threads=min(threads, 10), timeout=timeout,
+                                                known_hosts=set(hosts) | set(new_names))
+    return data
 
 
 def findings(data: dict[str, Any]) -> list[dict[str, str]]:

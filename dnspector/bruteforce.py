@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,8 @@ class BruteforceReport:
     domain: str
     tried: int = 0
     found: dict[str, dict[str, Any]] = field(default_factory=dict)
+    recursive: dict[str, dict[str, Any]] = field(default_factory=dict)
+    wildcard_parents: list[str] = field(default_factory=list)
     wildcard_ips: list[str] = field(default_factory=list)
     filtered_wildcard: int = 0
     duration: float = 0.0
@@ -49,6 +52,8 @@ class BruteforceReport:
             "domain": self.domain,
             "tried": self.tried,
             "found": self.found,
+            "recursive": self.recursive,
+            "wildcard_parents": self.wildcard_parents,
             "wildcard_ips": self.wildcard_ips,
             "filtered_wildcard": self.filtered_wildcard,
             "duration_seconds": round(self.duration, 2),
@@ -137,3 +142,36 @@ def bruteforce(
     report.tried = total
     report.duration = time.monotonic() - start
     return report
+
+
+RECURSIVE_WORDS = ["www", "api", "app", "admin", "dev", "staging", "test", "internal", "portal", "auth", "sso", "vpn",
+                   "mail", "git", "ci", "jenkins", "grafana", "kibana", "monitor", "metabase", "db", "static", "cdn",
+                   "docs", "status", "backend", "frontend", "web", "dashboard", "console", "manager", "control"]
+
+
+def parent_zones(known: set[str], domain: str, max_parents: int = 10) -> list[str]:
+    """Intermediate names that already have children (``staging.aws`` in ``x.staging.aws.example.com``)."""
+    parents: Counter[str] = Counter()
+    for host in known:
+        rel = host[: -len(domain) - 1] if host.endswith("." + domain) else ""
+        labels = rel.split(".") if rel else []
+        for depth in range(1, len(labels)):
+            parents[".".join(labels[depth:])] += 1
+    return [p for p, _ in parents.most_common()][:max_parents]
+
+
+def recursive_bruteforce(resolver: dns.resolver.Resolver, report: BruteforceReport, known: set[str],
+                         words: list[str] | None = None, threads: int = 20, rate: float = 0.0,
+                         max_parents: int = 10) -> None:
+    """Brute force under every discovered sub-zone, with wildcard detection per sub-zone. Updates ``report``."""
+    seen = known | set(report.found)
+    for parent in parent_zones(seen, report.domain, max_parents):
+        zone = f"{parent}.{report.domain}"
+        sub = bruteforce(resolver, zone, words or RECURSIVE_WORDS, threads=threads, rate=rate)
+        report.tried += sub.tried
+        report.duration += sub.duration
+        if sub.wildcard_ips:
+            report.wildcard_parents.append(zone)
+        for host, info in sub.found.items():
+            if host not in seen:
+                report.recursive[host] = {**info, "parent": zone}
