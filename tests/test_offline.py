@@ -222,6 +222,10 @@ class CliParsing(unittest.TestCase):
         args, _ = self.parse(["example.com", "-t", "3", "-q", "-T", "5"])
         self.assertEqual((args.timeout, args.quiet, args.threads), (3.0, True, 5))
 
+    def test_limits_default_to_unlimited(self):
+        args, _ = self.parse(["example.com", "-A"])
+        self.assertEqual((args.http_limit, args.shot_limit), (0, 0))
+
     def test_screenshots_imply_http_and_join_aggressive(self):
         args, _ = self.parse(["example.com", "-S"])
         self.assertTrue(args.http)
@@ -311,6 +315,14 @@ class HttpAnalysis(unittest.TestCase):
         grade, present = http_probe.grade(headers, https=True)
         self.assertEqual((grade, present["XFO"], present["Permissions"]), ("B", True, False))
         self.assertEqual(http_probe.grade(headers, https=False)[0], "C")  # HSTS ignored over HTTP
+
+    def test_probe_all_has_no_limit_by_default(self):
+        hosts = [f"h{i}.example.com" for i in range(400)]
+        with mock.patch.object(http_probe, "probe_host", lambda h, d, s, t: {"host": h, "chain": []}):
+            data = http_probe.probe_all(hosts, "example.com", threads=8, extras=False)
+            self.assertEqual((data["probed"], data["skipped"]), (400, 0))
+            data = http_probe.probe_all(hosts, "example.com", threads=8, limit=100, extras=False)
+            self.assertEqual((data["probed"], data["skipped"]), (100, 300))
 
     def test_findings_aggregate_nonprod_hosts(self):
         data = {"hosts": [{"host": "app.staging.example.com", "status": 200, "https": True, "non_production": True, "auth_wall": False},
@@ -784,6 +796,14 @@ class Screenshots(unittest.TestCase):
         self.assertEqual([t["host"] for t in targets], ["example.com", "api.example.com", "app0.example.com"])
         self.assertEqual(len(targets[2]["similar"]), 11)
         self.assertEqual(beyond, 1)  # the 525 group is last and falls beyond the limit
+
+    def test_zero_limit_means_every_distinct_page(self):
+        rows = [{"host": f"h{i}.example.com", "status": 200, "title": f"page {i}", "chain": [{"url": f"https://h{i}.example.com/"}]}
+                for i in range(250)]
+        targets, beyond = screenshots.select_targets(rows, "example.com")
+        self.assertEqual((len(targets), beyond), (250, 0))
+        targets, beyond = screenshots.select_targets(rows, "example.com", limit=10)
+        self.assertEqual((len(targets), beyond), (10, 240))
 
     def test_cli_backend_captions_come_from_the_web_probe(self):
         import tempfile

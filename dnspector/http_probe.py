@@ -347,7 +347,7 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
     return result
 
 
-def probe_all(hosts: list[str], domain: str, threads: int = 20, timeout: float = 8.0, limit: int = 100,
+def probe_all(hosts: list[str], domain: str, threads: int = 20, timeout: float = 8.0, limit: int = 0,
               extras: bool = True) -> dict[str, Any]:
     try:
         from urllib3.exceptions import InsecureRequestWarning
@@ -355,7 +355,7 @@ def probe_all(hosts: list[str], domain: str, threads: int = 20, timeout: float =
         warnings.simplefilter("ignore", InsecureRequestWarning)
     except ImportError:  # pragma: no cover
         pass
-    selected = hosts[:limit]
+    selected = hosts[:limit] if limit > 0 else list(hosts)  # 0 = no limit
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
     adapter = requests.adapters.HTTPAdapter(pool_connections=threads, pool_maxsize=threads)
@@ -368,7 +368,7 @@ def probe_all(hosts: list[str], domain: str, threads: int = 20, timeout: float =
                         if (san == domain or san.endswith("." + domain)) and san.lstrip("*.") not in known
                         and san.lstrip("*.") != domain})
     alive = [r for r in rows if "status" in r]
-    data = {"hosts": rows, "probed": len(selected), "skipped": max(0, len(hosts) - limit), "alive": len(alive),
+    data = {"hosts": rows, "probed": len(selected), "skipped": len(hosts) - len(selected), "alive": len(alive),
             "new_names_from_certs": new_names}
     if extras:
         origins: dict[str, str | None] = {}

@@ -79,13 +79,13 @@ def build_parser() -> argparse.ArgumentParser:
     tuning.add_argument("--resolve", action="store_true", help="resolve passive subdomains and check their CNAMEs (implies -sd)")
     tuning.add_argument("-W", "--wordlist", metavar="FILE", help="wordlist for -b (default: built-in ~200 words)")
     tuning.add_argument("--dkim-selectors", metavar="LIST", help="comma-separated DKIM selectors to try in addition to the defaults")
-    tuning.add_argument("--http-limit", type=int, default=300, metavar="N", help="max hosts probed by -H (default: 300)")
+    tuning.add_argument("--http-limit", type=int, default=0, metavar="N", help="max hosts probed by -H (default: 0 = no limit)")
     tuning.add_argument("--perm-limit", type=int, default=4000, metavar="N", help="max permutations resolved by -P (default: 4000)")
     tuning.add_argument("--walk-limit", type=int, default=2000, metavar="N", help="max names collected by -zw (default: 2000)")
     tuning.add_argument("--ptr-limit", type=int, default=1024, metavar="N", help="max IPs reverse-resolved by -N (default: 1024)")
     tuning.add_argument("--no-verify-takeover", action="store_true", help="in -c, do not fetch pages to confirm takeover fingerprints")
-    tuning.add_argument("--shot-limit", type=int, default=100, metavar="N",
-                        help="max distinct pages captured by -S; identical pages are grouped (default: 100)")
+    tuning.add_argument("--shot-limit", type=int, default=0, metavar="N",
+                        help="max distinct pages captured by -S; identical pages are grouped (default: 0 = no limit)")
     tuning.add_argument("--screenshots-dir", metavar="DIR", help="where -S stores images (default: ~/.local/share/dnspector/screenshots)")
     tuning.add_argument("--screenshot-backend", choices=("auto", "playwright", "cli"), default="auto",
                         help="force a screenshot backend (default: Playwright when installed)")

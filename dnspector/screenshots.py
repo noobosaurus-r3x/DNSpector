@@ -202,7 +202,7 @@ def _priority(row: dict[str, Any]) -> int:
     return 4 if status < 500 else 5
 
 
-def select_targets(http_rows: list[dict[str, Any]], domain: str, limit: int = 100) -> tuple[list[dict[str, Any]], int]:
+def select_targets(http_rows: list[dict[str, Any]], domain: str, limit: int = 0) -> tuple[list[dict[str, Any]], int]:
     """One capture per distinct page: hosts showing the same status and title (Cloudflare Access logins, CDN error
     pages, parked pages...) are grouped behind one representative. Real content first, CDN errors last."""
     groups: dict[tuple, list[dict[str, Any]]] = {}
@@ -221,6 +221,8 @@ def select_targets(http_rows: list[dict[str, Any]], domain: str, limit: int = 10
     # Pages shared by 3+ hosts are generic (SSO walls, parked or error pages): they come after unique pages.
     ordered.sort(key=lambda item: (item[1] + (1 if item[2] >= 3 else 0), item[2], item[0]["host"]))
     targets = [t for t, _, _ in ordered]
+    if limit <= 0:  # 0 = every distinct page
+        return targets, 0
     return targets[:limit], max(0, len(targets) - limit)
 
 

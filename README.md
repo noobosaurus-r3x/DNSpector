@@ -96,12 +96,12 @@ cat scope.txt | dnspector -c --json
 | `-iL FILE` | Read targets from a file. `*.` prefixes and comments are handled. |
 | `-a` | Run every light module. |
 | `-A` | `-a` plus permutations, netblocks, buckets, JavaScript and screenshots. Brute force stays separate: add `-b` explicitly. |
-| `--shot-limit N` / `--screenshots-dir DIR` / `--screenshot-backend` | Caps and storage for `-S` (default 100 distinct pages; hosts showing the same page are grouped behind one capture); the backend is `auto` (Playwright first), `playwright` or `cli`. |
+| `--shot-limit N` / `--screenshots-dir DIR` / `--screenshot-backend` | Optional cap and storage for `-S`. No limit by default (`0`): every distinct page is captured, and hosts showing the same page share one capture. The backend is `auto` (Playwright first), `playwright` or `cli`. |
 | `--diff` / `--save` | Compare with the last saved scan, or just save it. History lives in `~/.local/share/dnspector/scans` (`--state-dir`), readable by you only. |
 | `--perm-limit N` / `--walk-limit N` / `--ptr-limit N` | Caps for `-P`, `-zw` and `-N`. |
 | `--no-verify-takeover` | In `-c`, do not fetch pages to confirm takeover fingerprints. |
 | `--html FILE` | Write a self-contained HTML report (no external assets, light and dark theme, filterable tables). |
-| `--http-limit N` | Max hosts probed by `-H` (default 300). The report says when it cut hosts. |
+| `--http-limit N` | Optional cap on hosts probed by `-H`. No limit by default (`0`); set one for huge scopes or programs with strict rate limits. The report says when a cap left hosts out. |
 | `--no-internetdb` | Do not send IPs to Shodan InternetDB in `-i`. |
 | `--dkim-selectors a,b` | Extra DKIM selectors to try before the built-in list. |
 | `-T N` | Worker threads (default 20). |
