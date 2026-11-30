@@ -58,7 +58,7 @@ def fingerprint(resolver: dns.resolver.Resolver, name: str) -> dict[str, set[str
 
 def find(resolver: dns.resolver.Resolver, domain: str, brands: list[str], result: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
     session = requests.Session()
-    session.headers["User-Agent"] = "Mozilla/5.0 (compatible; DNSpector/2.5; +https://github.com/noobosaurus-r3x/DNSpector)"
+    session.headers["User-Agent"] = "Mozilla/5.0 (compatible; DNSpector/2.6; +https://github.com/noobosaurus-r3x/DNSpector)"
     own = registrable_domain(domain)
     candidates: dict[str, set[str]] = {}
     orgs = organisations(result)

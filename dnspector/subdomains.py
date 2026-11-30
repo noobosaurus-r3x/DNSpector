@@ -12,9 +12,10 @@ from typing import Any, Callable
 import dns.resolver
 import requests
 
+from dnspector import wayback
 from dnspector.resolver import query
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.5; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.6; +https://github.com/noobosaurus-r3x/DNSpector)"
 HTTP_TIMEOUT = 20
 
 Source = Callable[[str, requests.Session, float], set[str]]
@@ -92,10 +93,11 @@ def src_urlscan(domain: str, session: requests.Session, timeout: float) -> set[s
 
 
 def src_wayback(domain: str, session: requests.Session, timeout: float) -> set[str]:
-    url = (f"https://web.archive.org/cdx/search/cdx?url=*.{domain}/*&output=text"
-           f"&fl=original&collapse=urlkey&limit=20000")
-    response = _get(session, url, timeout)
-    return extract_hostnames(response.text, domain)
+    """Shares its download with the archived-URL module (-U): the CDX API is queried once per scan."""
+    data = wayback.fetch(domain)
+    if data["error"] and not data["rows"]:
+        raise ValueError(data["error"])
+    return extract_hostnames("\n".join(row[0] for row in data["rows"]), domain)
 
 
 def src_certspotter(domain: str, session: requests.Session, timeout: float) -> set[str]:

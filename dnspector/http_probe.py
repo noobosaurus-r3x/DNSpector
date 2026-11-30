@@ -15,7 +15,7 @@ import requests
 
 from dnspector import web_extras
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.5"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.6"
 MAX_BODY = 200_000
 MAX_HOPS = 6
 
@@ -59,6 +59,20 @@ INTERESTING_TITLES = [(r"index of /", "MEDIUM", "Directory listing"), (r"welcome
                        "INFO", "Admin / DevOps interface")]
 SESSION_COOKIE = re.compile(r"sess|auth|token|sid$|^sid|jwt|login|remember|connect\.sid|_session", re.I)
 NONPROD = re.compile(r"(^|[.-])(dev|develop|staging|stage|stg|preprod|pre-prod|preproduction|uat|qa|test|testing|sandbox|demo|int)([.-]|\d|$)")
+
+
+def decode_body(raw: bytes, content_type: str) -> str:
+    """Declared charset first (header, then <meta>), else UTF-8; requests' Latin-1 default garbles UTF-8 titles."""
+    if not raw:
+        return ""
+    declared = re.search(r"charset=([\w-]+)", content_type, re.I)
+    meta = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", raw[:4096], re.I)
+    for charset in ([declared.group(1)] if declared else []) + ([meta.group(1).decode()] if meta else []) + ["utf-8"]:
+        try:
+            return raw.decode(charset)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("latin-1")
 
 
 def _title(body: str) -> str:
@@ -268,7 +282,7 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
 
     raw = final.raw.read(MAX_BODY, decode_content=True) if final.raw else b""
     final.close()
-    body = raw.decode(final.encoding or "utf-8", errors="replace") if raw else ""
+    body = decode_body(raw, final.headers.get("Content-Type", ""))
     headers = {k.lower(): v for k, v in final.headers.items()}
     final_url = result["chain"][-1]["url"]
     final_host = urlsplit(final_url).hostname or ""

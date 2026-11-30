@@ -458,6 +458,9 @@ class Terminal:
 
     def permutations(self, data: dict[str, Any]) -> None:
         self.section("Permutations", f"{len(data['found'])} found / {data['tried']} tried ({data['generated']} generated)")
+        if data.get("wildcard_zones"):
+            self.line(f"[yellow]wildcard zones skipped[/] {escape(', '.join(data['wildcard_zones'][: self.limit(8) or 999]))} "
+                      f"[dim]({data.get('skipped_wildcard', 0)} guesses not sent: any name resolves there)[/]")
         if data["found"]:
             self.line(escape(", ".join(sorted(data["found"]))))
 
@@ -510,9 +513,11 @@ class Terminal:
         origins = [o for o in extras.get("origins", []) if any(o.get(k) for k in ("security_txt", "robots", "sitemap", "favicon", "favicon_declared"))]
         weak_csp = [r for r in data.get("hosts", []) if any(i["severity"] == "HIGH" for i in r.get("csp_issues", []))]
         alive = [r for r in data.get("hosts", []) if "status" in r]
-        if not (origins or weak_csp or data.get("new_names_from_certs") or extras.get("new_hosts") or (self.verbose and alive)):
+        if not (origins or weak_csp or data.get("new_names_from_certs") or extras.get("new_hosts") or (self.verbose and alive) or data.get("skipped")):
             return
         self.section("Web details", f"{data['alive']}/{data['probed']} answered" + (f" · {len(data.get('skipped_private', []))} private skipped" if data.get("skipped_private") else ""))
+        if data.get("skipped"):
+            self.line(f"[yellow]{data['skipped']} live host(s) were not probed because of --http-limit {data['probed']}[/] [dim](raise it to cover them)[/]")
         if self.verbose and alive:
             table = _table("Host", "Chain / final URL", "Headers", "TLS", "CSP / cookies")
             for r in sorted(alive, key=lambda x: x["host"]):
@@ -633,7 +638,10 @@ class Terminal:
         if data.get("error"):
             self.section("Archived URLs", data["error"])
             return
-        self.section("Archived URLs", f"{data['urls']} URLs · {len(data['sensitive'])} sensitive · {len(data['admin'])} admin")
+        self.section("Archived URLs", f"{data['urls']} URLs · {len(data['sensitive'])} sensitive · {len(data['admin'])} admin"
+                     + (" · partial" if data.get("partial") else ""))
+        if data.get("partial"):
+            self.line(f"[yellow]{escape(data['partial'])}[/]")
         for item in data.get("sensitive", [])[: self.limit(8)]:
             self.line(f"[yellow]file[/]  {escape(_short(item['url'], 110))} [dim]{item['status']}[/]")
         for item in data.get("admin", [])[: self.limit(5)]:
@@ -719,7 +727,11 @@ class Terminal:
     def screenshots(self, data: dict[str, Any]) -> None:
         shots = data.get("shots", [])
         taken = [x for x in shots if x.get("file")]
-        self.section("Screenshots", f"{len(taken)}/{len(shots)} captured · {data.get('backend', 'none')}")
+        grouped = sum(len(x.get("similar", [])) for x in shots)
+        note = f"{len(taken)}/{len(shots)} distinct pages captured · {data.get('backend', 'none')}"
+        note += f" · {grouped} identical hosts grouped" if grouped else ""
+        note += f" · {data['not_captured_limit']} beyond --shot-limit" if data.get("not_captured_limit") else ""
+        self.section("Screenshots", note)
         if data.get("error"):
             self.line(f"[red]{escape(data['error'])}[/] [dim](pip install playwright && playwright install chromium, or install Chromium)[/]")
             return
@@ -731,6 +743,9 @@ class Terminal:
         failed = [x for x in shots if not x.get("file")]
         for x in failed[: self.limit(5)]:
             self.line(f"[dim]{escape(x['host'])}: {escape(x.get('error', 'failed'))}[/]")
+        for x in [x for x in shots if x.get("similar")][: self.limit(6) or 999]:
+            self.line(f"[dim]{escape(x['host'])} also stands for {len(x['similar'])} identical host(s): "
+                      f"{escape(_short(x.get('title') or str(x.get('status', '')), 40))}[/]")
         blocked = sum(x.get("blocked_requests", 0) for x in shots)
         if blocked:
             self.line(f"[yellow]{blocked} request(s) to private or loopback addresses were blocked during captures[/]")

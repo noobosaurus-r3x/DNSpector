@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.5"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.6"
 VIEWPORT = {"width": 1280, "height": 800}
 CHROMIUM_NAMES = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome")
 CHROMIUM_FLAGS = ["--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--disable-background-networking",
@@ -184,6 +184,46 @@ def _cli_one(binary: str, target: dict[str, str], out: Path, timeout: float) -> 
     return row
 
 
+CDN_ERRORS = set(range(520, 531)) | {502, 503, 504}
+
+
+def _priority(row: dict[str, Any]) -> int:
+    status = row.get("status") or 0
+    if row.get("interesting"):
+        return 0
+    if 200 <= status < 300:
+        return 1
+    if status in (401, 403):
+        return 2
+    if 300 <= status < 400:
+        return 3
+    if status in CDN_ERRORS:
+        return 6
+    return 4 if status < 500 else 5
+
+
+def select_targets(http_rows: list[dict[str, Any]], domain: str, limit: int = 100) -> tuple[list[dict[str, Any]], int]:
+    """One capture per distinct page: hosts showing the same status and title (Cloudflare Access logins, CDN error
+    pages, parked pages...) are grouped behind one representative. Real content first, CDN errors last."""
+    groups: dict[tuple, list[dict[str, Any]]] = {}
+    for row in http_rows:
+        if "status" not in row or not row.get("chain"):
+            continue
+        title = (row.get("title") or "").strip().lower()
+        key = (row["status"], title) if title else (row["status"], f"untitled:{row.get('server', '')}:{row.get('content_length', 0) // 512}")
+        groups.setdefault(key, []).append(row)
+    ordered = []
+    for members in groups.values():
+        members.sort(key=lambda r: (r["host"] != domain, r["host"] != f"www.{domain}", len(r["host"]), r["host"]))
+        lead = members[0]
+        ordered.append(({"host": lead["host"], "url": lead["chain"][0]["url"], "status": lead["status"], "title": lead.get("title", ""),
+                         "similar": [m["host"] for m in members[1:]]}, min(_priority(m) for m in members), len(members)))
+    # Pages shared by 3+ hosts are generic (SSO walls, parked or error pages): they come after unique pages.
+    ordered.sort(key=lambda item: (item[1] + (1 if item[2] >= 3 else 0), item[2], item[0]["host"]))
+    targets = [t for t, _, _ in ordered]
+    return targets[:limit], max(0, len(targets) - limit)
+
+
 def capture(targets: list[dict[str, str]], domain: str, out_dir: str | None = None, timeout: float = 15.0,
             concurrency: int = 4, backend: str = "auto") -> dict[str, Any]:
     """``targets``: [{"host": ..., "url": ...}]. Never raises: problems are reported in the result."""
@@ -211,7 +251,13 @@ def capture(targets: list[dict[str, str]], domain: str, out_dir: str | None = No
         result["private_requests"] = "not filtered (command-line Chromium cannot block sub-requests)"
         with ThreadPoolExecutor(max_workers=max(1, min(concurrency, 4))) as pool:
             result["shots"] = list(pool.map(lambda t: _cli_one(binary, t, out, timeout), targets))
+    by_host = {t["host"]: t for t in targets}
     for shot in result["shots"]:
+        target = by_host.get(shot["host"], {})
+        shot["similar"] = target.get("similar", [])
+        for key in ("status", "title"):  # the command-line backend cannot read them: reuse the web probe's
+            if not shot.get(key) and target.get(key):
+                shot[key] = target[key]
         if shot.get("file"):
             os.chmod(shot["file"], 0o600)
             thumb = thumbnail(Path(shot["file"]), out / f"{safe_name(shot['host'])}.thumb.jpg")

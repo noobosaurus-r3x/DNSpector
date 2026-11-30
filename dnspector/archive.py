@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import re
-import time
 from collections import Counter
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-import requests
+from dnspector import wayback
 
 SENSITIVE_EXT = re.compile(r"\.(env|bak|backup|old|orig|save|swp|sql|sqlite|db|dump|zip|tar|tgz|gz|7z|rar|log|conf|config|cfg|ini|"
                            r"ya?ml|key|pem|p12|pfx|crt|csv|xlsx?|docx?|pdf|ps1|sh|git|svn|htpasswd|DS_Store)$", re.I)
-SENSITIVE_PATH = re.compile(r"/(\.git|\.svn|\.env|wp-config|phpinfo|server-status|\.well-known/openid|backup|dump)", re.I)
+SENSITIVE_PATH = re.compile(r"/(\.git|\.svn|\.env|wp-config|phpinfo|server-status|backup|dump)", re.I)  # public discovery docs are not sensitive
 ADMIN_PATH = re.compile(r"/(admin|administrator|wp-admin|wp-login|phpmyadmin|adminer|manager|dashboard|console|cpanel|"
                         r"jenkins|grafana|kibana|actuator|swagger|api-docs|graphql|graphiql|debug|internal|staff)(/|$|\?|\.)", re.I)
 API_PATH = re.compile(r"/(api|rest|v[0-9]+|graphql|rpc|ws|json)(/|$)", re.I)
@@ -22,23 +21,9 @@ INTERESTING_PARAMS = {"redirect", "redirect_uri", "redirect_url", "url", "uri", 
                       "id", "user", "uid", "email", "token", "key", "api_key", "apikey", "secret", "password", "debug", "lang"}
 
 
-def fetch(domain: str, timeout: float = 40.0, limit: int = 30000) -> list[list[str]] | None:
-    params = {"url": f"*.{domain}/*", "output": "json", "fl": "original,statuscode,mimetype", "collapse": "urlkey", "limit": str(limit)}
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; DNSpector/2.5; +https://github.com/noobosaurus-r3x/DNSpector)"}
-    for attempt in range(2):
-        try:
-            response = requests.get("https://web.archive.org/cdx/search/cdx", params=params, headers=headers, timeout=timeout)
-            if response.status_code in (429, 502, 503, 504):
-                time.sleep(5)
-                continue
-            response.raise_for_status()
-            rows = response.json()
-            return rows[1:] if rows and rows[0] and rows[0][0] == "original" else rows
-        except (requests.RequestException, ValueError):
-            if attempt:
-                return None
-            time.sleep(5)
-    return None
+def fetch(domain: str, timeout: float = 75.0) -> dict[str, Any]:
+    """Rows from the shared Wayback download (see wayback.py): reused if the subdomain source already fetched them."""
+    return wayback.fetch(domain, deadline=max(timeout, 30.0))
 
 
 def analyze(rows: list[list[str]], domain: str, known_hosts: set[str]) -> dict[str, Any]:

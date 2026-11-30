@@ -262,7 +262,7 @@ def check_mta_sts_policy(report: EmailReport, real_mx: list[str], timeout: float
     url = f"https://mta-sts.{report.domain}/.well-known/mta-sts.txt"
     try:
         response = requests.get(url, timeout=timeout, allow_redirects=False,
-                                headers={"User-Agent": "Mozilla/5.0 (compatible; DNSpector/2.5)"})
+                                headers={"User-Agent": "Mozilla/5.0 (compatible; DNSpector/2.6)"})
     except requests.exceptions.SSLError as exc:
         report.mta_sts_policy = {"url": url, "error": f"TLS error: {str(exc)[:100]}"}
         report.add("MEDIUM", "MTA-STS policy is served without a valid certificate",

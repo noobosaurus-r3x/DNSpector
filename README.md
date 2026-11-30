@@ -22,7 +22,7 @@ DNSpector queries DNS directly through `dnspython` (no `dig` subprocess), checks
 | SRV & well-known names | `-s` | 45 SRV services (Active Directory, Kerberos, SIP/Teams, XMPP, mail, CalDAV, KMS...), well-known TXT names (`_acme-challenge`, `_amazonses`, `_atproto`...) and hosts that reveal vendors (`autodiscover`, `lyncdiscover`, `enterpriseregistration`, `adfs`...). |
 | Cloud tenants & SaaS | `-C` | Microsoft 365 / Entra ID tenant ID, region and federation (ADFS URL), probable SaaS tenants named after the brand (SharePoint, onmicrosoft, Okta, Atlassian, Slack, Zendesk, Freshdesk, ServiceNow, Salesforce, Webex, Zoom), Firebase Realtime Database and Storage exposure for projects referenced in TXT records. |
 | NSEC zone walking | `-zw` | Enumerates every name of a zone signed with plain NSEC, like an AXFR. Detects NSEC3 and synthetic answers (Cloudflare) and stops cleanly. |
-| Permutations | `-P` | Generates variants of names already discovered (environment swaps, number increments, prefixes, new levels) and resolves them, with wildcard filtering. No wordlist involved. |
+| Permutations | `-P` | Generates variants of names already discovered (environment swaps, number increments, prefixes, new levels) and resolves them. Sub-zones with a wildcard (any name resolves) are detected first and skipped, so no phantom hosts. No wordlist involved. |
 | Netblocks | `-N` | Finds the organisation's own ranges from SPF `ip4`/`ip6`, whois owners (RIPEstat) and ASNs named after the brand, then sweeps PTR records over them. |
 | Cloud buckets | `-B` | S3, Google Cloud Storage, Azure Blob and DigitalOcean Spaces buckets named after the brand or seen in JavaScript. Records only whether they exist and are listable; nothing is downloaded. |
 | JavaScript | `-J` | Scripts loaded by the probed pages: API endpoints, hostnames, cloud storage, secrets (AWS, Stripe, GitHub, Slack, SendGrid, private keys... always masked) and exposed source maps. Implies `-H`. |
@@ -96,12 +96,12 @@ cat scope.txt | dnspector -c --json
 | `-iL FILE` | Read targets from a file. `*.` prefixes and comments are handled. |
 | `-a` | Run every light module. |
 | `-A` | `-a` plus permutations, netblocks, buckets, JavaScript and screenshots. Brute force stays separate: add `-b` explicitly. |
-| `--shot-limit N` / `--screenshots-dir DIR` / `--screenshot-backend` | Caps and storage for `-S`; the backend is `auto` (Playwright first), `playwright` or `cli`. |
+| `--shot-limit N` / `--screenshots-dir DIR` / `--screenshot-backend` | Caps and storage for `-S` (default 100 distinct pages; hosts showing the same page are grouped behind one capture); the backend is `auto` (Playwright first), `playwright` or `cli`. |
 | `--diff` / `--save` | Compare with the last saved scan, or just save it. History lives in `~/.local/share/dnspector/scans` (`--state-dir`), readable by you only. |
 | `--perm-limit N` / `--walk-limit N` / `--ptr-limit N` | Caps for `-P`, `-zw` and `-N`. |
 | `--no-verify-takeover` | In `-c`, do not fetch pages to confirm takeover fingerprints. |
 | `--html FILE` | Write a self-contained HTML report (no external assets, light and dark theme, filterable tables). |
-| `--http-limit N` | Max hosts probed by `-H` (default 100). |
+| `--http-limit N` | Max hosts probed by `-H` (default 300). The report says when it cut hosts. |
 | `--no-internetdb` | Do not send IPs to Shodan InternetDB in `-i`. |
 | `--dkim-selectors a,b` | Extra DKIM selectors to try before the built-in list. |
 | `-T N` | Worker threads (default 20). |

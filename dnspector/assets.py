@@ -53,8 +53,13 @@ def build(domain: str, result: dict[str, Any]) -> list[dict[str, Any]]:
         add_ips(entry, item.get("a", []))
         entry["cname"] = entry["cname"] or item.get("cname", "")
 
+    wildcard_zones = set((result.get("permutations") or {}).get("wildcard_zones", []))
     networks = {r["ip"]: r for r in (result.get("ips") or {}).get("ips", [])}
-    shots = {x["host"]: x for x in (result.get("screenshots") or {}).get("shots", []) if x.get("file")}
+    shots: dict[str, dict[str, Any]] = {}
+    for shot in (result.get("screenshots") or {}).get("shots", []):
+        if shot.get("file"):
+            for host in [shot["host"], *shot.get("similar", [])]:  # identical pages share one capture
+                shots.setdefault(host, shot)
     web = {r["host"]: r for r in (result.get("http") or {}).get("hosts", [])}
     cname_checks = (result.get("checks") or {}).get("cname_targets") or {}
     lame = {d["zone"] for d in (result.get("delegations") or {}).get("delegations", []) if not d["healthy"]}
@@ -94,6 +99,8 @@ def build(domain: str, result: dict[str, Any]) -> list[dict[str, Any]]:
             item["flags"].add(f"takeover: {takeover['verdict']}")
         if host in lame:
             item["flags"].add("lame delegation")
+        if any(host.endswith("." + zone) for zone in wildcard_zones):
+            item["flags"].add("wildcard zone")
         item["flags"] = sorted(item["flags"])
         if item["ips"] or item["flags"] or "http" in item:
             out.append(item)

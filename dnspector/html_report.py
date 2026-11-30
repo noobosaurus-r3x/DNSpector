@@ -361,7 +361,11 @@ def _bruteforce(data: dict[str, Any]) -> tuple[str, str]:
 
 
 def _permutations(data: dict[str, Any]) -> tuple[str, str]:
-    return f'{len(data["found"])} found / {data["tried"]} tried', _found_list(data["found"])
+    note = ""
+    if data.get("wildcard_zones"):
+        note = (f'<p class="warn">Wildcard zones skipped ({data.get("skipped_wildcard", 0)} guesses not sent, any name resolves there): '
+                f'{mono(", ".join(data["wildcard_zones"]))}</p>')
+    return f'{len(data["found"])} found / {data["tried"]} tried', note + _found_list(data["found"])
 
 
 def _ips(data: dict[str, Any], scope: str) -> tuple[str, str]:
@@ -436,6 +440,8 @@ def _http(data: dict[str, Any], scope: str) -> tuple[str, str]:
         out += "<h3>New names (certificates, sitemaps)</h3>" + chips(names)
     if data.get("skipped_private"):
         out += f'<p class="muted">Not probed (private or loopback addresses): {e(", ".join(data["skipped_private"]))}</p>'
+    if data.get("skipped"):
+        out = f'<p class="warn">{data["skipped"]} live host(s) were not probed because of --http-limit {data.get("probed", 0)}.</p>' + out
     return f'{data.get("alive", 0)}/{data.get("probed", 0)} answered', out
 
 
@@ -485,17 +491,23 @@ def _screenshots(data: dict[str, Any]) -> tuple[str, str]:
         if not uri:
             continue
         status = f' · {e(x["status"])}' if x.get("status") else ""
+        similar = x.get("similar", [])
+        also = (f'<br><span class="warn" title="{e(", ".join(similar))}">+{len(similar)} identical host(s): '
+                f'{e(", ".join(similar[:3]))}{" …" if len(similar) > 3 else ""}</span>') if similar else ""
         figures.append(f'<figure><img class="shot" src="{uri}" alt="screenshot of {e(x["host"])}" loading="lazy">'
                        f'<figcaption><b>{e(x["host"])}</b><span class="muted">{e(x.get("title", ""))}{status}'
-                       f'{" · partial" if x.get("partial") else ""}</span></figcaption></figure>')
+                       f'{" · partial" if x.get("partial") else ""}</span>{also}</figcaption></figure>')
     notes = ""
+    if data.get("not_captured_limit"):
+        notes += f'<p class="warn">{data["not_captured_limit"]} more distinct page(s) were not captured because of --shot-limit.</p>'
     if data.get("backend") == "chromium-cli":
         notes += '<p class="warn">Captured with command-line Chromium: requests to private addresses were not filtered.</p>'
     failed = [x for x in shots if not x.get("file")]
     if failed:
         notes += "<h3>Not captured</h3>" + "".join(f'<div class="muted">{e(x["host"])}: {e(x.get("error", "failed"))}</div>' for x in failed)
     body = (f'<div class="gallery">{"".join(figures)}</div>' if figures else '<p class="empty">No screenshot.</p>') + notes
-    return f'{len(taken)}/{len(shots)} captured · {data.get("backend", "")}', body
+    grouped = sum(len(x.get("similar", [])) for x in shots)
+    return f'{len(taken)} distinct pages · {grouped} identical hosts grouped · {data.get("backend", "")}', body
 
 
 def _buckets(data: dict[str, Any]) -> tuple[str, str]:
@@ -516,7 +528,7 @@ def _related(data: dict[str, Any]) -> tuple[str, str]:
 def _archive(data: dict[str, Any], scope: str) -> tuple[str, str]:
     if data.get("error"):
         return "unavailable", f'<p class="muted">{e(data["error"])}</p>'
-    out = ""
+    out = f'<p class="warn">{e(data["partial"])}</p>' if data.get("partial") else ""
     if data.get("sensitive"):
         out += "<h3>Sensitive-looking files</h3>" + table(["URL", "Status"], [[mono(u["url"]), e(u["status"])] for u in data["sensitive"]], scope + "-s", True)
     if data.get("admin"):

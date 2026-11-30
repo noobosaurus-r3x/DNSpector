@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from dnspector import (archive, assets, buckets, screenshots, delegations, expired, js_analysis, related, bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
+from dnspector import (archive, assets, buckets, screenshots, wayback, delegations, expired, js_analysis, related, bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
                        permutations, propagation, records, subdomains, web_extras, wellknown, zone_transfer, zone_walk)
 from dnspector.resolver import QueryResult, normalize_domain, txt_strings
 from dnspector.zone_transfer import AxfrResult
@@ -284,6 +284,12 @@ class Intel(unittest.TestCase):
 
 
 class HttpAnalysis(unittest.TestCase):
+    def test_titles_are_decoded_as_utf8_without_a_declared_charset(self):
+        raw = "<title>Café — Menu du jour</title>".encode()
+        self.assertEqual(http_probe._title(http_probe.decode_body(raw, "text/html")), "Café — Menu du jour")
+        latin = "<title>Caf\xe9</title>".encode("latin-1")
+        self.assertEqual(http_probe._title(http_probe.decode_body(latin, "text/html; charset=iso-8859-1")), "Café")
+
     def test_csp_unsafe_inline_and_missing_directives(self):
         issues = {i["issue"] for i in http_probe.analyze_csp("default-src https: 'unsafe-inline'; connect-src 'self' http://127.0.0.1:*")}
         self.assertIn("default-src allows 'unsafe-inline'", issues)
@@ -418,6 +424,24 @@ class Permutations(unittest.TestCase):
             self.assertIn(expected, names)
         self.assertFalse({"api.staging.aws", "web01", "admin-dev"} & names)  # known names are never re-generated
         self.assertTrue(all(len(label) <= 63 for n in names for label in n.split(".")))
+
+    def test_guesses_inside_wildcard_subzones_are_never_sent(self):
+        sent = []
+
+        def fake_detect(resolver, zone, probes=3):
+            return {"192.0.2.10"} if zone.endswith("preview.example.com") else set()
+
+        def fake_bruteforce(resolver, domain, words, threads=20, rate=0.0, progress=None):
+            sent.extend(words)
+            return bruteforce.BruteforceReport(domain=domain, tried=len(words))
+
+        known = {"admin.preview.example.com", "api.staging.example.com"}
+        with mock.patch.object(permutations, "detect_wildcard", fake_detect), mock.patch.object(permutations, "bruteforce", fake_bruteforce):
+            data = permutations.run(None, "example.com", known)
+        self.assertTrue(sent)
+        self.assertFalse([w for w in sent if w.endswith("preview")])
+        self.assertIn("preview.example.com", data["wildcard_zones"])
+        self.assertGreater(data["skipped_wildcard"], 0)
 
     def test_limit_and_parent_zones(self):
         known = {f"h{i}.staging.aws.example.com" for i in range(30)}
@@ -688,6 +712,7 @@ class RelatedAndArchive(unittest.TestCase):
 
     def test_archive_classification(self):
         rows = [["https://x.example.com/backup.sql", "200", "text/plain"], ["https://example.com/admin/?next=/a", "302", "text/html"],
+                ["https://example.com/.well-known/openid-configuration", "200", "application/json"],
                 ["https://api.example.com/v1/users/42?id=1", "200", "application/json"]]
         data = archive.analyze(rows, "example.com", {"example.com"})
         self.assertEqual([u["url"] for u in data["sensitive"]], ["https://x.example.com/backup.sql"])
@@ -748,6 +773,29 @@ class Screenshots(unittest.TestCase):
         self.assertEqual(data["backend"], "none")
         self.assertIn("neither Playwright nor", data["error"])
 
+    def test_identical_pages_are_grouped_and_real_content_comes_first(self):
+        def row(host, status, title):
+            return {"host": host, "status": status, "title": title, "chain": [{"url": f"https://{host}/", "status": status}]}
+
+        rows = [row(f"x{i}.preview.example.com", 525, "example.com | 525: SSL handshake failed") for i in range(40)]
+        rows += [row(f"app{i}.example.com", 200, "Sign in · Cloudflare Access") for i in range(12)]
+        rows += [row("example.com", 200, "Home"), row("api.example.com", 401, "")]
+        targets, beyond = screenshots.select_targets(rows, "example.com", limit=3)
+        self.assertEqual([t["host"] for t in targets], ["example.com", "api.example.com", "app0.example.com"])
+        self.assertEqual(len(targets[2]["similar"]), 11)
+        self.assertEqual(beyond, 1)  # the 525 group is last and falls beyond the limit
+
+    def test_cli_backend_captions_come_from_the_web_probe(self):
+        import tempfile
+        targets = [{"host": "a.example.com", "url": "https://a.example.com/", "status": 200, "title": "Admin", "similar": ["b.example.com"]}]
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(screenshots, "playwright_available", lambda: False), \
+             mock.patch.object(screenshots, "chromium_binary", lambda: "/usr/bin/chromium"), \
+             mock.patch.object(screenshots, "_cli_one", lambda b, t, out, timeout: {"host": t["host"], "url": t["url"]}):
+            data = screenshots.capture(targets, "example.com", out_dir=tmp)
+        shot = data["shots"][0]
+        self.assertEqual((shot["status"], shot["title"], shot["similar"]), (200, "Admin", ["b.example.com"]))
+
     def test_safe_file_names(self):
         self.assertEqual(screenshots.safe_name("A.Example.com"), "a.example.com")
         self.assertNotIn("/", screenshots.safe_name("../../etc/passwd"))
@@ -763,6 +811,70 @@ class Screenshots(unittest.TestCase):
             page = html_report.render([result])
         self.assertIn("data:image/jpeg;base64,", page)
         self.assertNotIn(tmp, page)  # the local folder never appears in the report
+
+
+class Wayback(unittest.TestCase):
+    class FakeResponse:
+        def __init__(self, status=200, lines=(), stall_after=None, headers=None):
+            self.status_code, self.lines, self.stall_after, self.headers = status, list(lines), stall_after, headers or {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise wayback.requests.HTTPError(str(self.status_code))
+
+        def iter_lines(self, decode_unicode=True):
+            for i, line in enumerate(self.lines):
+                if self.stall_after is not None and i == self.stall_after:
+                    raise wayback.requests.Timeout("stalled")
+                yield line
+
+    class FakeSession:
+        def __init__(self, responses):
+            self.responses, self.calls = list(responses), 0
+
+        def get(self, *args, **kwargs):
+            self.calls += 1
+            return self.responses.pop(0)
+
+    def setUp(self):
+        wayback.clear_cache()
+
+    def test_one_download_is_shared_between_modules(self):
+        session = self.FakeSession([self.FakeResponse(lines=["https://a.example.com/x 200 text/html", "https://b.example.com/ 301 text/html"])])
+        first = wayback.fetch("example.com", session=session)
+        second = wayback.fetch("example.com", session=session)
+        self.assertEqual(session.calls, 1)
+        self.assertIs(first, second)
+        self.assertEqual(first["rows"][0], ["https://a.example.com/x", "200", "text/html"])
+        self.assertTrue(first["complete"])
+
+    def test_retries_after_rate_limit(self):
+        session = self.FakeSession([self.FakeResponse(status=429, headers={"Retry-After": "0"}),
+                                    self.FakeResponse(lines=["https://a.example.com/ 200 text/html"])])
+        data = wayback.fetch("example.com", session=session)
+        self.assertEqual((session.calls, len(data["rows"]), data["complete"]), (2, 1, True))
+
+    def test_stalled_stream_keeps_partial_rows(self):
+        lines = ["https://a.example.com/ 200 text/html", "https://b.example.com/ 200 text/html", "never read"]
+        session = self.FakeSession([self.FakeResponse(lines=lines, stall_after=2)])
+        data = wayback.fetch("example.com", session=session)
+        self.assertEqual(len(data["rows"]), 2)
+        self.assertFalse(data["complete"])
+        self.assertIn("partial", data["error"])
+
+    def test_subdomain_source_reports_total_failure(self):
+        with mock.patch.object(wayback, "fetch", lambda domain, **kw: {"rows": [], "error": "timed out", "complete": False}):
+            with self.assertRaises(ValueError):
+                subdomains.src_wayback("example.com", None, 5)
+        rows = [["https://dev.example.com/a", "200", "text/html"], ["https://other.org/", "200", "text/html"]]
+        with mock.patch.object(wayback, "fetch", lambda domain, **kw: {"rows": rows, "error": None, "complete": True}):
+            self.assertEqual(subdomains.src_wayback("example.com", None, 5), {"dev.example.com"})
 
 
 class HtmlReport(unittest.TestCase):

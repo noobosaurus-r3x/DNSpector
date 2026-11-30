@@ -79,12 +79,13 @@ def build_parser() -> argparse.ArgumentParser:
     tuning.add_argument("--resolve", action="store_true", help="resolve passive subdomains and check their CNAMEs (implies -sd)")
     tuning.add_argument("-W", "--wordlist", metavar="FILE", help="wordlist for -b (default: built-in ~200 words)")
     tuning.add_argument("--dkim-selectors", metavar="LIST", help="comma-separated DKIM selectors to try in addition to the defaults")
-    tuning.add_argument("--http-limit", type=int, default=100, metavar="N", help="max hosts probed by -H (default: 100)")
+    tuning.add_argument("--http-limit", type=int, default=300, metavar="N", help="max hosts probed by -H (default: 300)")
     tuning.add_argument("--perm-limit", type=int, default=4000, metavar="N", help="max permutations resolved by -P (default: 4000)")
     tuning.add_argument("--walk-limit", type=int, default=2000, metavar="N", help="max names collected by -zw (default: 2000)")
     tuning.add_argument("--ptr-limit", type=int, default=1024, metavar="N", help="max IPs reverse-resolved by -N (default: 1024)")
     tuning.add_argument("--no-verify-takeover", action="store_true", help="in -c, do not fetch pages to confirm takeover fingerprints")
-    tuning.add_argument("--shot-limit", type=int, default=50, metavar="N", help="max screenshots taken by -S (default: 50)")
+    tuning.add_argument("--shot-limit", type=int, default=100, metavar="N",
+                        help="max distinct pages captured by -S; identical pages are grouped (default: 100)")
     tuning.add_argument("--screenshots-dir", metavar="DIR", help="where -S stores images (default: ~/.local/share/dnspector/screenshots)")
     tuning.add_argument("--screenshot-backend", choices=("auto", "playwright", "cli"), default="auto",
                         help="force a screenshot backend (default: Playwright when installed)")
@@ -385,10 +386,16 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
 
     if exists and args.urls:
         with Step(term, "Archived URLs") as step:
-            rows = archive.fetch(domain, timeout=max(args.http_timeout, 30.0))
+            download = archive.fetch(domain, timeout=75.0)
             known = known_names(domain, result)
-            result["archive"] = archive.analyze(rows, domain, known) if rows is not None else {"error": "Wayback Machine unavailable", "urls": 0}
-            step.summary = result["archive"].get("error") or f"{result['archive']['urls']} URLs, {len(result['archive']['sensitive'])} sensitive"
+            if download["rows"]:
+                result["archive"] = archive.analyze(download["rows"], domain, known)
+                if not download["complete"]:
+                    result["archive"]["partial"] = download["error"]
+            else:
+                result["archive"] = {"error": f"Wayback Machine: {download['error']}", "urls": 0}
+            step.summary = result["archive"].get("error") or (f"{result['archive']['urls']} URLs, {len(result['archive']['sensitive'])} sensitive"
+                                                              + (" (partial)" if result["archive"].get("partial") else ""))
         add(archive.findings(result["archive"]), "Recon")
 
     if exists and args.bruteforce:
@@ -464,7 +471,8 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             result["http"] = http_probe.probe_all(order, domain, threads=args.threads, timeout=min(args.http_timeout, 10.0),
                                                   limit=args.http_limit)
             result["http"]["skipped_private"] = sorted(set(host_ips) - routable)
-            step.summary = f"{result['http']['alive']}/{result['http']['probed']} answered"
+            step.summary = f"{result['http']['alive']}/{result['http']['probed']} answered" + (
+                f", {result['http']['skipped']} not probed (--http-limit)" if result["http"].get("skipped") else "")
         add(http_probe.findings(result["http"]), "Web")
         add(web_extras.findings(result["http"].get("extras") or {}, domain), "Web")
         if args.js:
@@ -477,14 +485,17 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         for row in result["http"].get("hosts", []):
             row.pop("inline_js", None)
         if args.screenshots:
-            alive = [r for r in result["http"].get("hosts", []) if "status" in r and r.get("chain")]
-            alive.sort(key=lambda r: (r["host"] != domain, r["host"] != f"www.{domain}", r["host"]))
-            targets = [{"host": r["host"], "url": r["chain"][0]["url"]} for r in alive[: args.shot_limit]]
+            targets, beyond_limit = screenshots.select_targets(result["http"].get("hosts", []), domain, args.shot_limit)
             with Step(term, "Screenshots") as step:
                 result["screenshots"] = screenshots.capture(targets, domain, args.screenshots_dir, timeout=min(args.http_timeout, 15.0),
                                                             concurrency=min(args.threads, 6), backend=args.screenshot_backend)
+                result["screenshots"]["not_captured_limit"] = beyond_limit
                 taken = sum(1 for x in result["screenshots"]["shots"] if x.get("file"))
-                step.summary = result["screenshots"].get("error") or f"{taken}/{len(targets)} captured with {result['screenshots']['backend']}"
+                grouped = sum(len(t.get("similar", [])) for t in targets)
+                step.summary = result["screenshots"].get("error") or (
+                    f"{taken}/{len(targets)} distinct pages with {result['screenshots']['backend']}"
+                    + (f", {grouped} identical hosts grouped" if grouped else "")
+                    + (f", {beyond_limit} beyond --shot-limit" if beyond_limit else ""))
 
     if exists and args.buckets:
         extra = sorted(set((result.get("js") or {}).get("buckets", [])) | set(firebase_projects(resolver, domain, result)))
