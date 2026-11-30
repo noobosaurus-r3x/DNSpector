@@ -209,7 +209,7 @@ def verify_takeover(host: str, info: dict[str, Any], timeout: float = 8.0) -> di
     for scheme in ("https", "http"):
         try:
             response = requests.get(f"{scheme}://{host}/", timeout=timeout, verify=False, allow_redirects=True,
-                                    headers={"User-Agent": "Mozilla/5.0 DNSpector/2.6"}, stream=True)
+                                    headers={"User-Agent": "Mozilla/5.0 DNSpector/2.7"}, stream=True)
             body = response.raw.read(150_000, decode_content=True).decode(errors="replace")
             response.close()
         except Exception:

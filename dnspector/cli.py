@@ -7,7 +7,6 @@ import ipaddress
 import re
 import sys
 import time
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any

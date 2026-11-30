@@ -738,6 +738,9 @@ class Terminal:
         self.line(f"[dim]saved in[/] {escape(data['dir'])}")
         if data.get("backend") == "chromium-cli":
             self.line("[yellow]command-line Chromium: sub-requests to private addresses are not blocked; install Playwright to filter them[/]")
+        for key, style in (("note", "dim"), ("warning", "yellow")):
+            if data.get(key):
+                self.line(f"[{style}]{escape(data[key])}[/]")
         if data.get("playwright_error"):
             self.line(f"[dim]Playwright failed ({escape(data['playwright_error'])}), fell back to Chromium[/]")
         failed = [x for x in shots if not x.get("file")]

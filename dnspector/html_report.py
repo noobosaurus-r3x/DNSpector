@@ -1,107 +1,309 @@
-"""Self-contained HTML report (no external assets): sidebar navigation, overview, filterable findings, assets, details."""
+"""Self-contained HTML report: one file, no external assets, vanilla JavaScript only.
+
+Layout: sidebar navigation, a top bar with a report-wide search, then overview (key facts and small charts), findings
+grouped by severity, assets (one row per host, filters, sorting, exports), screenshots and collapsible module details.
+Clicking a host opens a panel with everything known about it. Each screenshot is embedded once and reused everywhere.
+"""
 
 from __future__ import annotations
 
+import base64
+import json
+import os
+import re
+from collections import Counter
 from datetime import datetime, timezone
 from html import escape
 from typing import Any
 
 from dnspector import __version__
 
-CSS = """
-:root{--bg:#f6f7f9;--panel:#fff;--panel2:#fafbfc;--text:#1c2230;--muted:#687083;--line:#e2e5eb;--accent:#0e7490;--accent-soft:#e0f2f7;
---code:#f1f3f6;--chip:#eef1f5;--crit:#991b1b;--high:#dc2626;--med:#d97706;--low:#0891b2;--info:#64748b;--ok:#15803d;--warn:#b45309;
---shadow:0 1px 2px rgba(16,24,40,.05)}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0d1016;--panel:#151a22;--panel2:#11151c;--text:#e5e8ee;--muted:#8b93a5;
---line:#252b36;--accent:#22d3ee;--accent-soft:#0f2f37;--code:#1b2029;--chip:#202633;--ok:#4ade80;--warn:#fbbf24;--info:#8b93a5;--shadow:none}}
-:root[data-theme=dark]{--bg:#0d1016;--panel:#151a22;--panel2:#11151c;--text:#e5e8ee;--muted:#8b93a5;--line:#252b36;--accent:#22d3ee;
---accent-soft:#0f2f37;--code:#1b2029;--chip:#202633;--ok:#4ade80;--warn:#fbbf24;--info:#8b93a5;--shadow:none}
-*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:16px}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-a{color:var(--accent)}
-.layout{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:100vh}
-aside{position:sticky;top:0;height:100vh;overflow:auto;border-right:1px solid var(--line);background:var(--panel2);padding:18px 14px}
-aside .brand{font-weight:700;font-size:15px;margin-bottom:2px}aside .ver{color:var(--muted);font-size:12px;margin-bottom:14px}
-aside .target{font-weight:600;margin:14px 0 4px;font-size:13px;word-break:break-all}
-aside .group{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin:12px 0 4px}
-aside a.nav{display:flex;justify-content:space-between;gap:8px;padding:4px 8px;border-radius:6px;color:var(--text);text-decoration:none;font-size:13px}
-aside a.nav:hover{background:var(--accent-soft)}aside a.nav span{color:var(--muted);font-size:12px}
-aside button{margin-top:16px;width:100%}
-main{padding:24px 28px 80px;max-width:1400px}
-header.page{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:18px}
-h1{font-size:24px;margin:0 0 4px}h2{font-size:16px;margin:0}h3{font-size:12px;margin:18px 0 8px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
-.meta{color:var(--muted);font-size:12px}
-.sevrow{display:flex;gap:6px;flex-wrap:wrap}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin:16px 0;box-shadow:var(--shadow)}
-.card>.head,.card>summary{display:flex;align-items:center;gap:10px;padding:14px 18px;list-style:none;cursor:pointer}
-.card>.head{cursor:default}.card>summary::-webkit-details-marker{display:none}
-.card>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s;margin-right:2px}
-.card[open]>summary::before{transform:rotate(45deg)}
-.card .note{color:var(--muted);font-size:12px;margin-left:auto;text-align:right}
+CSS = """:root{color-scheme:light;--bg:#f5f6f8;--surface:#fff;--surface-2:#f9fafb;--border:#e4e7ec;--border-strong:#d0d5dd;--text:#101828;--text-2:#475467;
+--muted:#667085;--accent:#0e7490;--accent-weak:#e0f2f7;--focus:#0ea5e9;--code:#f2f4f7;--ok:#067647;--warn:#b54708;--bad:#b42318;
+--sev-critical:#912018;--sev-high:#d92d20;--sev-medium:#dc6803;--sev-low:#0086c9;--sev-info:#667085;--t-cdn:#7a5af8;--t-cloud:#0086c9;--t-other:#b54708;
+--radius:10px;--shadow:0 1px 2px rgba(16,24,40,.06);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0c111d;--surface:#161b26;--surface-2:#121722;--border:#252b37;
+--border-strong:#333a47;--text:#f5f5f6;--text-2:#cecfd2;--muted:#94969c;--accent:#22d3ee;--accent-weak:#0e2a33;--code:#1f242f;--ok:#47cd89;--warn:#fdb022;
+--bad:#f97066;--sev-info:#85888e;--shadow:none}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#0c111d;--surface:#161b26;--surface-2:#121722;--border:#252b37;--border-strong:#333a47;--text:#f5f5f6;
+--text-2:#cecfd2;--muted:#94969c;--accent:#22d3ee;--accent-weak:#0e2a33;--code:#1f242f;--ok:#47cd89;--warn:#fdb022;--bad:#f97066;--sev-info:#85888e;--shadow:none}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}
+.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+aside.nav{position:sticky;top:0;height:100vh;overflow:auto;border-right:1px solid var(--border);background:var(--surface-2);padding:20px 12px}
+.brand{font-weight:700;font-size:15px;padding:0 8px}.brand small{display:block;color:var(--muted);font-weight:400;font-size:12px;margin-top:2px}
+.nav .target{font-weight:600;font-size:13px;margin:18px 8px 6px;word-break:break-all}
+.nav .group{color:var(--muted);font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;margin:14px 8px 4px}
+.nav a{display:flex;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;color:var(--text-2);font-size:13px}
+.nav a:hover{background:var(--accent-weak);color:var(--text);text-decoration:none}.nav a span{color:var(--muted);font-size:12px}
+main{min-width:0}
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;padding:12px 28px;background:color-mix(in srgb,var(--bg) 88%,transparent);
+backdrop-filter:blur(8px);border-bottom:1px solid var(--border)}
+.search{flex:1;max-width:520px;position:relative}.search input{width:100%;padding:8px 12px 8px 34px;border:1px solid var(--border-strong);border-radius:8px;
+background:var(--surface);color:var(--text);font:inherit}
+.search::before{content:"⌕";position:absolute;left:12px;top:50%;transform:translateY(-52%);color:var(--muted);font-size:16px}
+.search kbd{position:absolute;right:8px;top:50%;transform:translateY(-50%)}
+kbd{font:11px var(--mono);border:1px solid var(--border-strong);border-bottom-width:2px;border-radius:4px;padding:1px 5px;color:var(--muted);background:var(--surface)}
+.topbar .spacer{flex:1}.content{padding:24px 28px 96px;max-width:1360px}
+button,.btn{font:inherit;font-size:12.5px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text);border-radius:7px;padding:5px 10px;cursor:pointer;
+line-height:1.4}button:hover{border-color:var(--accent)}button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.linklike{border:0;background:none;padding:0;color:var(--accent);cursor:pointer;font:inherit;text-align:left}.linklike:hover{text-decoration:underline}
+header.page{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;align-items:flex-end;margin:4px 0 20px}
+h1{font-size:24px;line-height:1.2;margin:0}h2{font-size:15px;margin:0}h3{font-size:11.5px;margin:20px 0 8px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.meta{color:var(--muted);font-size:12.5px;margin-top:4px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);margin:0 0 16px}
+.card>.head,.card>summary{display:flex;align-items:center;gap:10px;padding:14px 18px;list-style:none}.card>summary{cursor:pointer}
+.card>summary::-webkit-details-marker{display:none}
+.card>summary::before{content:"";width:6px;height:6px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(-45deg);transition:transform .15s;margin:0 4px 0 2px}
+.card[open]>summary::before{transform:rotate(45deg)}.card .note{color:var(--muted);font-size:12.5px;margin-left:auto;text-align:right}
 .card .body{padding:0 18px 18px;overflow-x:auto}
-.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
-.fact{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
-.fact .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em}.fact .v{margin-top:2px;word-break:break-word}
-.counters{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
-.counter{background:var(--accent-soft);border-radius:10px;padding:8px 14px}.counter b{font-size:20px;color:var(--accent);margin-right:6px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.charts{columns:300px;column-gap:32px;margin-top:20px}.charts>div{break-inside:avoid;margin-bottom:20px}
+.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
+.fact{border:1px solid var(--border);border-radius:8px;padding:10px 12px}.fact .k{color:var(--muted);font-size:11.5px}.fact .v{margin-top:2px;word-break:break-word}
+.kpis{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0 4px}.kpi{flex:1;min-width:120px;border:1px solid var(--border);border-radius:8px;padding:10px 14px}
+.kpi b{display:block;font-size:22px;line-height:1.2}.kpi span{color:var(--muted);font-size:12px}
+.bars{display:grid;grid-template-columns:minmax(80px,max-content) 1fr 3ch;gap:6px 10px;align-items:center;font-size:12.5px}
+.bars .label{color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}
+.bars .track{display:block;background:var(--code);border-radius:99px;height:8px;overflow:hidden}.bars .fill{display:block;height:100%;background:var(--accent);border-radius:99px}
+.bars .n{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
+.stack{display:flex;height:10px;border-radius:99px;overflow:hidden;background:var(--code);margin:8px 0 10px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--text-2)}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px}
 table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600;white-space:nowrap;position:sticky;top:0;background:var(--panel)}
-tbody tr:hover td{background:var(--panel2)}td:first-child{white-space:nowrap}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
-td:first-child .mono{overflow-wrap:normal}
-.badge{display:inline-block;min-width:54px;text-align:center;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.03em;color:#fff}
-.CRITICAL{background:var(--crit)}.HIGH{background:var(--high)}.MEDIUM{background:var(--med)}.LOW{background:var(--low)}.INFO{background:var(--info)}
-.chip{display:inline-block;padding:1px 8px;margin:1px 3px 1px 0;border-radius:99px;background:var(--chip);font-size:12px;white-space:nowrap}
-.chip.risk{background:var(--high);color:#fff}.chip.warn{background:var(--med);color:#fff}
-.ok{color:var(--ok)}.bad{color:var(--high);font-weight:600}.warn{color:var(--warn)}.muted{color:var(--muted)}
-.gA,.gB{color:var(--ok);font-weight:700}.gC,.gD{color:var(--warn);font-weight:700}.gF{color:var(--high);font-weight:700}
-.t-cdn{color:#a855f7}.t-cloud{color:var(--low)}.t-other{color:var(--warn)}.t-private{color:var(--muted)}
-.kv{display:grid;grid-template-columns:max-content 1fr;gap:5px 20px}.kv dt{color:var(--muted)}.kv dd{margin:0;word-break:break-word}
-.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px}
-input.filter{flex:1;min-width:180px;max-width:320px;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--text)}
-button{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:8px;padding:5px 10px;cursor:pointer;font:inherit;font-size:12px}
-button.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.finding{display:grid;grid-template-columns:70px 110px 1fr;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
-.finding .mod{color:var(--muted);font-size:12px;padding-top:2px}.finding .t{font-weight:600}.finding .d{color:var(--muted);font-size:13px;margin-top:2px}
-.net{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+th{position:sticky;top:57px;z-index:1;background:var(--surface);font-size:11.5px;color:var(--muted);font-weight:600;white-space:nowrap;user-select:none}
+th[data-sortable]{cursor:pointer}th[data-sortable]:hover{color:var(--text)}th[aria-sort=ascending]::after{content:" ▲"}th[aria-sort=descending]::after{content:" ▼"}
+tbody tr:hover td{background:var(--surface-2)}td:first-child{white-space:nowrap}.num{text-align:right;font-variant-numeric:tabular-nums}
+.mono{font-family:var(--mono);font-size:12.5px;overflow-wrap:anywhere}td:first-child .mono{overflow-wrap:normal}
+.badge{display:inline-block;min-width:64px;text-align:center;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.03em;color:#fff}
+.CRITICAL{background:var(--sev-critical)}.HIGH{background:var(--sev-high)}.MEDIUM{background:var(--sev-medium)}.LOW{background:var(--sev-low)}.INFO{background:var(--sev-info)}
+.chip{display:inline-block;padding:1px 8px;margin:2px 4px 2px 0;border-radius:99px;background:var(--code);font-size:12px;white-space:nowrap;color:var(--text-2)}
+.chip.risk{background:var(--bad);color:#fff}.chip.warn{background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+button.chip{border:1px solid transparent;cursor:pointer}button.chip.on{background:var(--accent);color:#fff}
+.ok{color:var(--ok)}.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn)}.muted{color:var(--muted)}.small{font-size:12px}
+.status{font-family:var(--mono);font-size:12.5px;font-weight:600;white-space:nowrap}.s2{color:var(--ok)}.s3{color:var(--accent)}.s4{color:var(--warn)}.s5{color:var(--bad)}
+.gA,.gB{color:var(--ok);font-weight:700}.gC,.gD{color:var(--warn);font-weight:700}.gF{color:var(--bad);font-weight:700}
+.t-cdn{color:var(--t-cdn)}.t-cloud{color:var(--t-cloud)}.t-other{color:var(--t-other)}.t-private{color:var(--muted)}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:6px 20px;margin:0}.kv dt{color:var(--muted)}.kv dd{margin:0;word-break:break-word}
+.toolbar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:0 0 12px}.toolbar .sep{width:1px;height:20px;background:var(--border);margin:0 4px}
+.toolbar input{flex:1;min-width:180px;max-width:300px;padding:6px 10px;border:1px solid var(--border-strong);border-radius:7px;background:var(--surface);color:var(--text);font:inherit;font-size:13px}
+.toolbar .count{color:var(--muted);font-size:12.5px;margin-left:auto}
+.fgroup>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 0;font-weight:600}.fgroup>summary::-webkit-details-marker{display:none}
+.finding{display:grid;grid-template-columns:76px 104px 1fr auto;gap:12px;padding:10px 0;border-top:1px solid var(--border);align-items:start}
+.finding .mod{color:var(--muted);font-size:12px;padding-top:2px}.finding .t{font-weight:600}.finding .d{color:var(--text-2);font-size:13px;margin-top:2px}
+.finding .hosts{margin-top:4px}
+.copy{font-size:11.5px;padding:3px 8px;white-space:nowrap}.cmd{display:flex;gap:8px;align-items:center;margin-top:6px}
+.cmd code{font:12px var(--mono);background:var(--code);padding:3px 8px;border-radius:6px;overflow-wrap:anywhere}
+.net{border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 0}
 .net .ips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.net .ip{background:var(--code);border-radius:6px;padding:4px 8px;font-size:12px}
 .empty{color:var(--muted);font-style:italic}
-.clip{display:inline-block;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
-.nowrap{white-space:nowrap}td .ips div{white-space:nowrap}
-table.assets td:nth-child(1){min-width:230px;max-width:320px;white-space:normal}table.assets td:nth-child(1) .mono{overflow-wrap:break-word;word-break:break-word}
-table.assets td:nth-child(3){max-width:160px}table.assets td:nth-child(4) .clip{max-width:200px}
-table.assets td:nth-child(5){max-width:240px}table.assets td:nth-child(6){max-width:120px}
-.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
-.gallery figure{margin:0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.gallery img,img.shot{display:block;width:100%;aspect-ratio:16/10;object-fit:cover;object-position:top;cursor:zoom-in;background:var(--code)}
-.gallery figcaption{padding:8px 10px;font-size:12px}.gallery figcaption b{display:block;font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
-table.assets img.shot{width:140px;border-radius:6px;border:1px solid var(--line)}
-#lightbox{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:24px}
-#lightbox.on{display:flex}#lightbox img{max-width:100%;max-height:100%;border-radius:8px;box-shadow:0 10px 40px rgba(0,0,0,.5)}
-details>summary{cursor:pointer;margin:6px 0}pre.robots{max-height:460px;overflow:auto}
-pre.list{background:var(--code);border-radius:8px;padding:10px 12px;white-space:pre-wrap;word-break:break-all;margin:6px 0;font-size:12px}
-@media (max-width:900px){.layout{grid-template-columns:1fr}aside{position:static;height:auto;border-right:none;border-bottom:1px solid var(--line)}
-main{padding:16px}.finding{grid-template-columns:62px 1fr}.finding .mod{display:none}}
-@media print{aside,button,.toolbar{display:none}.layout{display:block}.card{break-inside:avoid;box-shadow:none}details.card>.body{display:block}}
-"""
+pre.list{background:var(--code);border-radius:8px;padding:10px 12px;white-space:pre-wrap;word-break:break-all;margin:6px 0;font:12px/1.55 var(--mono)}
+pre.robots{max-height:460px;overflow:auto}details>summary{cursor:pointer;margin:6px 0}
+.clip{display:inline-block;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}.nowrap{white-space:nowrap}
+td .ips div{white-space:nowrap}
+table.assets td:nth-child(1){min-width:190px;max-width:300px;white-space:normal}table.assets td:nth-child(1) .mono{overflow-wrap:break-word;word-break:break-word}
+table.assets td:nth-child(3){max-width:170px}
+table.assets .clip{display:block;max-width:180px}table.assets td:nth-child(5){max-width:260px}
+img.thumb{display:block;width:116px;aspect-ratio:16/10;object-fit:cover;object-position:top;border-radius:6px;border:1px solid var(--border);cursor:zoom-in;background:var(--code)}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.gallery figure{margin:0;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+.gallery img{display:block;width:100%;aspect-ratio:16/10;object-fit:cover;object-position:top;cursor:zoom-in;background:var(--code)}
+.gallery figcaption{padding:9px 11px;font-size:12.5px;display:grid;gap:2px}.gallery figcaption .title{color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.overlay{position:fixed;inset:0;background:rgba(10,13,18,.55);z-index:40;display:none}.overlay.on{display:block}
+#lightbox{position:fixed;inset:0;z-index:60;background:rgba(10,13,18,.85);display:none;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
+#lightbox.on{display:flex}#lightbox img{max-width:100%;max-height:100%;border-radius:8px;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(560px,100vw);z-index:50;background:var(--surface);border-left:1px solid var(--border);
+box-shadow:-12px 0 32px rgba(16,24,40,.18);transform:translateX(105%);transition:transform .18s ease;display:flex;flex-direction:column}
+.drawer.on{transform:none}.drawer header{display:flex;align-items:flex-start;gap:10px;padding:16px 18px;border-bottom:1px solid var(--border)}
+.drawer header h2{font:600 15px var(--mono);word-break:break-all}.drawer .body{padding:4px 18px 24px;overflow:auto}
+.drawer img{width:100%;border-radius:8px;border:1px solid var(--border);margin-top:12px;cursor:zoom-in}
+@media (max-width:960px){.app{grid-template-columns:1fr}aside.nav{display:none}.topbar,.content{padding-left:16px;padding-right:16px}
+.search{min-width:0}.search kbd,#expand{display:none}.topbar{gap:8px}
+.finding{grid-template-columns:70px 1fr}.finding .mod{display:none}.finding .act{grid-column:2}th{top:0}}
+@media print{aside.nav,.topbar,.toolbar,.drawer,.overlay,button{display:none!important}.app{display:block}.card{break-inside:avoid;box-shadow:none}
+details.card>.body{display:block}.content{padding:0;max-width:none}}"""
 
-JS = """
-function applyFilters(scope){var root=document.getElementById(scope);if(!root)return;
-var q=(root.querySelector('input.filter')||{value:''}).value.toLowerCase();
-var sev=[].map.call(root.querySelectorAll('button.sev.on'),function(b){return b.dataset.sev});
-root.querySelectorAll('[data-row]').forEach(function(el){var okText=el.textContent.toLowerCase().indexOf(q)>-1;
-var okSev=!el.dataset.sev||sev.length===0||sev.indexOf(el.dataset.sev)>-1;el.style.display=(okText&&okSev)?'':'none';});}
-document.querySelectorAll('input.filter').forEach(function(i){i.addEventListener('input',function(){applyFilters(i.dataset.scope)});});
-document.querySelectorAll('button.sev').forEach(function(b){b.addEventListener('click',function(){b.classList.toggle('on');applyFilters(b.dataset.scope)});});
-var tb=document.querySelector('button.theme');if(tb){tb.addEventListener('click',function(){var r=document.documentElement;
-var cur=r.getAttribute('data-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');r.setAttribute('data-theme',cur==='dark'?'light':'dark');});}
-var lb=document.getElementById('lightbox');document.querySelectorAll('img.shot').forEach(function(i){i.addEventListener('click',function(){
-lb.querySelector('img').src=i.src;lb.classList.add('on');});});if(lb){lb.addEventListener('click',function(){lb.classList.remove('on')});}
-document.addEventListener('keydown',function(ev){if(ev.key==='Escape'&&lb){lb.classList.remove('on')}});
-document.querySelectorAll('button.expand').forEach(function(b){b.addEventListener('click',function(){var open=b.dataset.open!=='1';
-document.querySelectorAll('details.card').forEach(function(d){d.open=open});b.dataset.open=open?'1':'0';b.textContent=open?'Collapse all':'Expand all';});});
-"""
+JS = r"""(function () {
+  'use strict';
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  const readJSON = id => { const el = document.getElementById(id); try { return el ? JSON.parse(el.textContent) : {}; } catch (e) { return {}; } };
+  const SHOTS = readJSON('shots-data');   // image id -> data URI (each image is stored once)
+  const HOSTS = readJSON('hosts-data');   // target index -> host -> details for the host panel
+
+  $$('img[data-shot]').forEach(img => { const src = SHOTS[img.dataset.shot]; if (src) img.src = src; });
+
+  const root = document.documentElement;
+  try { const saved = localStorage.getItem('dnspector-theme'); if (saved) root.dataset.theme = saved; } catch (e) {}
+  const themeBtn = $('#theme');
+  if (themeBtn) themeBtn.addEventListener('click', () => {
+    const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    root.dataset.theme = dark ? 'light' : 'dark';
+    try { localStorage.setItem('dnspector-theme', root.dataset.theme); } catch (e) {}
+  });
+
+  const lightbox = $('#lightbox');
+  document.addEventListener('click', ev => {
+    const img = ev.target.closest('img.zoom');
+    if (img && img.src) { lightbox.querySelector('img').src = img.src; lightbox.classList.add('on'); }
+  });
+  lightbox.addEventListener('click', () => lightbox.classList.remove('on'));
+
+  // Filters: a [data-scope-root] holds rows ([data-row]), an optional text input and toggle chips.
+  function applyScope(scope) {
+    if (!scope) return 0;
+    const input = scope.querySelector('input[data-filter]');
+    const q = input ? input.value.trim().toLowerCase() : '';
+    const active = group => $$(`button.chip.on[data-group="${group}"]`, scope).map(b => b.dataset.value);
+    const status = active('status'), sev = active('sev'), mod = active('module'), need = active('require');
+    const hideNoise = !!scope.querySelector('button.chip.on[data-group="hide"]');
+    let shown = 0, total = 0;
+    $$('[data-row]', scope).forEach(row => {
+      total += 1;
+      const d = row.dataset, flags = (d.flags || '').split(' ');
+      let ok = !q || (d.search || row.textContent).toLowerCase().includes(q);
+      if (ok && status.length) ok = status.includes(d.status || 'none');
+      if (ok && sev.length) ok = sev.includes(d.sev);
+      if (ok && mod.length) ok = mod.includes(d.module);
+      if (ok && need.length) ok = need.every(f => flags.includes(f));
+      if (ok && hideNoise) ok = !flags.includes('noise');
+      row.hidden = !ok;
+      if (ok) shown += 1;
+    });
+    const count = scope.querySelector('.count');
+    if (count) count.textContent = shown === total ? `${total} shown` : `${shown} of ${total} shown`;
+    $$('.fgroup', scope).forEach(g => { g.hidden = !g.querySelector('[data-row]:not([hidden])'); });
+    return shown;
+  }
+  ['input', 'search'].forEach(type => document.addEventListener(type, ev => {
+    const i = ev.target.closest && ev.target.closest('input[data-filter]');
+    if (i) applyScope(i.closest('[data-scope-root]'));
+  }));
+  document.addEventListener('click', ev => {
+    const chip = ev.target.closest('button.chip[data-group]');
+    if (!chip) return;
+    chip.classList.toggle('on');
+    chip.setAttribute('aria-pressed', chip.classList.contains('on'));
+    applyScope(chip.closest('[data-scope-root]'));
+  });
+  $$('[data-scope-root]').forEach(applyScope);
+
+  // Sorting: click a column header; numbers sort numerically, text naturally.
+  document.addEventListener('click', ev => {
+    const th = ev.target.closest('th[data-sortable]');
+    if (!th) return;
+    const table = th.closest('table'), body = table.tBodies[0], index = Array.from(th.parentNode.children).indexOf(th);
+    const dir = th.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending';
+    $$('th', table).forEach(h => h.removeAttribute('aria-sort'));
+    th.setAttribute('aria-sort', dir);
+    const key = r => { const c = r.children[index]; return c ? (c.dataset.sort !== undefined ? c.dataset.sort : c.textContent.trim()) : ''; };
+    const rows = Array.from(body.rows);
+    const numeric = rows.every(r => key(r) === '' || !isNaN(parseFloat(key(r))));
+    rows.sort((a, b) => {
+      const r = numeric ? (parseFloat(key(a)) || 0) - (parseFloat(key(b)) || 0) : key(a).localeCompare(key(b), undefined, {numeric: true});
+      return dir === 'ascending' ? r : -r;
+    });
+    rows.forEach(r => body.appendChild(r));
+  });
+
+  // Exports of the rows currently shown.
+  function download(name, text, type) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], {type}));
+    a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  }
+  document.addEventListener('click', ev => {
+    const b = ev.target.closest('button[data-export]');
+    if (!b) return;
+    const scope = b.closest('[data-scope-root]'), info = HOSTS[scope.dataset.target] || {}, name = scope.dataset.name || 'dnspector';
+    const hosts = $$('[data-row]', scope).filter(r => !r.hidden).map(r => r.dataset.host).filter(Boolean);
+    if (b.dataset.export === 'hosts') download(`${name}-hosts.txt`, hosts.join('\n') + '\n', 'text/plain');
+    if (b.dataset.export === 'urls') download(`${name}-urls.txt`, hosts.map(h => (info[h] || {}).url).filter(Boolean).join('\n') + '\n', 'text/plain');
+    if (b.dataset.export === 'csv') {
+      const cols = ['host', 'ips', 'network', 'asn', 'status', 'url', 'title', 'tech', 'tls_days', 'flags'];
+      const cell = v => { v = Array.isArray(v) ? v.join(' ') : (v == null ? '' : String(v)); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+      const lines = [cols.join(',')].concat(hosts.map(h => cols.map(c => cell((info[h] || {})[c])).join(',')));
+      download(`${name}-assets.csv`, lines.join('\n') + '\n', 'text/csv');
+    }
+  });
+
+  document.addEventListener('click', async ev => {
+    const b = ev.target.closest('button[data-copy]');
+    if (!b) return;
+    try { await navigator.clipboard.writeText(b.dataset.copy); }
+    catch (e) { const t = document.createElement('textarea'); t.value = b.dataset.copy; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); } catch (x) {} t.remove(); }
+    const label = b.textContent; b.textContent = 'Copied'; setTimeout(() => { b.textContent = label; }, 1200);
+  });
+
+  // Host panel: everything known about one host, in one place.
+  const drawer = $('#drawer'), overlay = $('#overlay');
+  const kv = rows => { rows = rows.filter(r => r[1]); return rows.length ? '<dl class="kv">' + rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('') + '</dl>' : ''; };
+  const chips = a => (a || []).map(x => `<span class="chip">${esc(x)}</span>`).join('');
+  const mono = v => v ? `<span class="mono">${esc(v)}</span>` : '';
+  function openHost(target, host, opener) {
+    const h = (HOSTS[target] || {})[host];
+    if (!h) return;
+    let html = kv([['Addresses', mono((h.ips || []).join(', '))], ['CNAME', mono(h.cname)],
+      ['Network', h.network ? `<span class="t-${esc(h.network_type || '')}">${esc(h.network)}</span>${h.asn ? ` <span class="muted">AS${esc(h.asn)}</span>` : ''}` : ''],
+      ['Open ports', mono((h.ports || []).join(', '))], ['Found by', chips(h.sources)], ['Flags', chips(h.flags)]]);
+    if (h.status !== undefined && h.status !== null) {
+      const tls = h.tls ? (h.tls.valid === false ? `<span class="bad">${esc(h.tls.error || 'invalid')}</span>`
+        : `${esc(h.tls.issuer || '')} <span class="muted">${esc(h.tls.days_left)} days ${esc(h.tls.protocol || '')}</span>`) : '';
+      html += '<h3>Web</h3>' + kv([['Status', `<span class="status s${String(h.status)[0]}">${esc((h.chain || []).join(' → '))}</span>`],
+        ['URL', h.url ? `<a class="mono" href="${esc(h.url)}" target="_blank" rel="noreferrer noopener">${esc(h.url)}</a>` : ''],
+        ['Title', esc(h.title || '')], ['Technologies', chips(h.tech)],
+        ['Headers', h.grade ? `<span class="g${esc(h.grade)}">${esc(h.grade)}</span>${(h.missing_headers || []).length ? ` <span class="muted">missing ${esc(h.missing_headers.join(', '))}</span>` : ''}` : ''],
+        ['TLS', tls], ['CSP', (h.csp || []).map(i => `<div>${esc(i)}</div>`).join('')], ['Cookies', (h.cookies || []).map(i => `<div class="mono">${esc(i)}</div>`).join('')]]);
+    }
+    if ((h.findings || []).length) html += '<h3>Findings</h3>' + h.findings.map(f => `<div style="margin:6px 0"><span class="badge ${esc(f.severity)}">${esc(f.severity)}</span> ${esc(f.title)}</div>`).join('');
+    if (h.shot && SHOTS[h.shot]) html += `<h3>Screenshot</h3><img class="zoom" src="${SHOTS[h.shot]}" alt="Screenshot of ${esc(host)}">` + (h.similar ? `<div class="muted small">Same page as ${esc(h.similar)} other host(s)</div>` : '');
+    drawer.querySelector('h2').textContent = host;
+    drawer.querySelector('.body').innerHTML = html || '<p class="empty">No details.</p>';
+    drawer.classList.add('on'); overlay.classList.add('on');
+    drawer.lastOpener = opener;
+    drawer.querySelector('button.close').focus();
+  }
+  function closeDrawer() { drawer.classList.remove('on'); overlay.classList.remove('on'); if (drawer.lastOpener) drawer.lastOpener.focus(); }
+  document.addEventListener('click', ev => { const t = ev.target.closest('[data-open-host]'); if (t) { ev.preventDefault(); openHost(t.dataset.target, t.dataset.openHost, t); } });
+  overlay.addEventListener('click', closeDrawer);
+  drawer.querySelector('button.close').addEventListener('click', closeDrawer);
+
+  // One search box for the whole report: it feeds every filter and opens sections with matches.
+  const search = $('#global-search');
+  function globalSearch() {
+    $$('[data-scope-root]').forEach(scope => {
+      const input = scope.querySelector('input[data-filter]');
+      if (!input) return;
+      input.value = search.value;
+      const n = applyScope(scope), card = scope.closest('details.card');
+      if (card && search.value && n) card.open = true;
+    });
+  }
+  if (search) ['input', 'search', 'change'].forEach(type => search.addEventListener(type, globalSearch));
+  document.addEventListener('keydown', ev => {
+    const typing = /input|textarea/i.test(document.activeElement.tagName);
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') { ev.preventDefault(); search.focus(); search.select(); }
+    else if (ev.key === '/' && !typing) { ev.preventDefault(); search.focus(); }
+    else if (ev.key === 'Escape') {
+      if (lightbox.classList.contains('on')) lightbox.classList.remove('on');
+      else if (drawer.classList.contains('on')) closeDrawer();
+      else if (document.activeElement === search) { search.value = ''; globalSearch(); search.blur(); }
+    }
+  });
+
+  const expand = $('#expand');
+  if (expand) expand.addEventListener('click', () => {
+    const open = expand.dataset.open !== '1';
+    $$('details.card').forEach(d => { d.open = open; });
+    expand.dataset.open = open ? '1' : '0';
+    expand.textContent = open ? 'Collapse all' : 'Expand all';
+  });
+})();"""
 
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 RISKY = ("takeover", "dangling", "lame")
@@ -119,18 +321,6 @@ def chips(items: list[str], cls: str = "") -> str:
     return "".join(f'<span class="chip {cls}">{e(i)}</span>' for i in items)
 
 
-def data_uri(path: str | None, limit: int = 600_000) -> str | None:
-    """Embed a local image (screenshots are never linked by path: sharing the report must not leak local folders)."""
-    import base64
-    import os
-
-    if not path or not os.path.isfile(path) or os.path.getsize(path) > limit:
-        return None
-    kind = "png" if path.endswith(".png") else "jpeg"
-    with open(path, "rb") as handle:
-        return f"data:image/{kind};base64," + base64.b64encode(handle.read()).decode()
-
-
 def badge(severity: str) -> str:
     return f'<span class="badge {e(severity)}">{e(severity)}</span>'
 
@@ -139,84 +329,309 @@ def kv(rows: list[tuple[str, str]]) -> str:
     return '<dl class="kv">' + "".join(f"<dt>{e(k)}</dt><dd>{v}</dd>" for k, v in rows if v not in (None, "")) + "</dl>"
 
 
-def table(headers: list[str], rows: list[list[str]], scope: str = "", filterable: bool = False, cls: str = "") -> str:
+def copy_button(text: str, label: str = "Copy") -> str:
+    return f'<button type="button" class="copy" data-copy="{e(text)}" aria-label="Copy {e(text)}">{e(label)}</button>'
+
+
+def status_class(status: Any) -> str:
+    return f"{str(status)[0]}xx" if isinstance(status, int) and 100 <= status < 600 else "none"
+
+
+# ---- images: every screenshot is embedded once, then referenced by id ---------------------------
+_IMAGE_IDS: dict[str, str] = {}
+_IMAGE_DATA: dict[str, str] = {}
+
+
+def image_id(path: str | None, limit: int = 800_000) -> str | None:
+    """Embed a local image once (never linked by path: sharing the report must not leak local folders)."""
+    if not path:
+        return None
+    if path in _IMAGE_IDS:
+        return _IMAGE_IDS[path]
+    if not os.path.isfile(path) or os.path.getsize(path) > limit:
+        return None
+    kind = "png" if path.endswith(".png") else "jpeg"
+    with open(path, "rb") as handle:
+        uri = f"data:image/{kind};base64," + base64.b64encode(handle.read()).decode()
+    ident = f"i{len(_IMAGE_IDS) + 1}"
+    _IMAGE_IDS[path], _IMAGE_DATA[ident] = ident, uri
+    return ident
+
+
+def img(path: str | None, cls: str, alt: str) -> str:
+    ident = image_id(path)
+    return f'<img class="{cls} zoom" data-shot="{ident}" alt="{e(alt)}" loading="lazy">' if ident else ""
+
+
+
+# ---- generic building blocks --------------------------------------------------------------------
+def table(headers: list[str], rows: list[list[str]], scope: str = "", filterable: bool = False, cls: str = "",
+          row_attrs: list[str] | None = None) -> str:
     if not rows:
         return '<p class="empty">Nothing found.</p>'
-    toolbar = (f'<div class="toolbar"><input class="filter" data-scope="{scope}" placeholder="Filter {len(rows)} rows…" '
-               f'aria-label="Filter rows"></div>') if filterable and scope else ""
-    head = "".join(f"<th>{e(h)}</th>" for h in headers)
-    body = "".join("<tr data-row>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
+    filterable = filterable or len(rows) > 12
+    head = "".join(f'<th scope="col" data-sortable>{e(h)}</th>' for h in headers)
+    attrs = row_attrs or [""] * len(rows)
+    body = "".join(f"<tr data-row {a}>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row, a in zip(rows, attrs))
     inner = f'<table class="{cls}"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'
-    if scope:
-        return f'<div id="{scope}">{toolbar}{inner}</div>'
-    return inner
+    if not filterable:
+        return f"<div data-scope-root>{inner}</div>"
+    return (f'<div data-scope-root><div class="toolbar"><input data-filter type="search" placeholder="Filter…" aria-label="Filter rows">'
+            f'<span class="count"></span></div>{inner}</div>')
 
 
 def card(anchor: str, title: str, note: str, body: str, open_: bool = True, collapsible: bool = True) -> str:
     if not collapsible:
-        return f'<section class="card" id="{anchor}"><div class="head"><h2>{e(title)}</h2><span class="note">{e(note)}</span></div><div class="body">{body}</div></section>'
+        return (f'<section class="card" id="{anchor}"><div class="head"><h2>{e(title)}</h2><span class="note">{e(note)}</span></div>'
+                f'<div class="body">{body}</div></section>')
     return (f'<details class="card" id="{anchor}"{" open" if open_ else ""}><summary><h2>{e(title)}</h2>'
             f'<span class="note">{e(note)}</span></summary><div class="body">{body}</div></details>')
 
 
-# ---- summary blocks ----------------------------------------------------------------------
+def host_button(host: str, index: int, label: str | None = None) -> str:
+    return (f'<button type="button" class="linklike mono" data-open-host="{e(host)}" data-target="{index}" '
+            f'title="Show everything about {e(host)}">{e(label or host)}</button>')
+
+
+def bars(items: list[tuple[str, int]], color: str = "var(--accent)") -> str:
+    if not items:
+        return '<p class="empty">No data.</p>'
+    top = max(n for _, n in items) or 1
+    return '<div class="bars">' + "".join(
+        f'<span class="label" title="{e(label)}">{e(label)}</span><span class="track"><span class="fill" '
+        f'style="width:{max(2, round(100 * n / top))}%;background:{color}"></span></span><span class="n">{n}</span>'
+        for label, n in items) + "</div>"
+
+
+# ---- reproduction commands for findings ---------------------------------------------------------
+COMMANDS: list[tuple[str, str]] = [  # title regex -> command template ({domain} and named groups)
+    (r"^Zone transfer allowed on (?P<ns>\S+) \((?P<ip>[^)]+)\)", "dig AXFR {domain} @{ip}"),
+    (r"^Dangling CNAME: (?P<host>\S+) -> (?P<target>\S+)", "dig +short CNAME {host} && dig A {target}"),
+    (r"^(Subdomain takeover candidate|Possible subdomain takeover \(edge case\)): (?P<host>\S+) -> ", "curl -skL https://{host}/ | head -40"),
+    (r"^(NS delegation takeover candidate|Lame delegation): (?P<zone>\S+)", "dig +trace NS {zone}"),
+    (r"^Referenced domain (?P<name>\S+) is", "whois {name}"),
+    (r"^No SPF record|^SPF ", "dig +short TXT {domain}"),
+    (r"^No DMARC record|^DMARC ", "dig +short TXT _dmarc.{domain}"),
+    (r"^No CAA record", "dig +short CAA {domain}"),
+    (r"^No MTA-STS policy|^MTA-STS ", "dig +short TXT _mta-sts.{domain}"),
+    (r"^DNSSEC NSEC zone walking", "dig +dnssec NSEC {domain}"),
+    (r"^Nameserver (?P<ns>\S+) is an open resolver", "dig A example.org @{ns}"),
+    (r"^Firebase Realtime Database is world-readable: (?P<url>\S+)", "curl -s '{url}/.json?shallow=true'"),
+]
+
+
+def reproduce(finding: dict[str, Any], domain: str) -> str | None:
+    for pattern, template in COMMANDS:
+        match = re.search(pattern, finding["title"])
+        if match:
+            return template.format(domain=domain, **{k: v for k, v in match.groupdict().items() if v})
+    if "http.favicon.hash:" in finding.get("detail", ""):
+        return re.search(r"http\.favicon\.hash:-?\d+", finding["detail"]).group(0)
+    return None
+
+
+def finding_hosts(finding: dict[str, Any], hosts: list[str]) -> list[str]:
+    """Hosts named in a finding, as whole names: example.com does not match inside api.example.com or example.com.evil.io."""
+    text = f"{finding['title']} {finding.get('detail', '')}"
+    return [host for host in hosts if re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w-]|\.[\w-])", text)]
+
+
+# ---- host data for the panel and the exports ------------------------------------------------------
+def hosts_data(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    http_rows = {r["host"]: r for r in (result.get("http") or {}).get("hosts", [])}
+    shots: dict[str, tuple[str, int]] = {}
+    for shot in (result.get("screenshots") or {}).get("shots", []):
+        if shot.get("file"):
+            for host in [shot["host"], *shot.get("similar", [])]:
+                shots.setdefault(host, (shot.get("thumb") or shot["file"], len(shot.get("similar", []))))
+    names = sorted((a["host"] for a in result.get("assets") or []), key=len, reverse=True)
+    per_host: dict[str, list[dict[str, str]]] = {}
+    for finding in result.get("findings", []):
+        for host in finding_hosts(finding, names):
+            per_host.setdefault(host, []).append({"severity": finding["severity"], "title": finding["title"]})
+    data: dict[str, dict[str, Any]] = {}
+    for a in result.get("assets") or []:
+        http = a.get("http") or {}
+        row = http_rows.get(a["host"], {})
+        tls = row.get("tls") or {}
+        entry: dict[str, Any] = {
+            "host": a["host"], "ips": a["ips"], "cname": a.get("cname", ""), "network": a.get("network", ""),
+            "network_type": a.get("network_type", ""), "asn": a.get("asn"), "ports": a.get("ports", []),
+            "sources": a.get("sources", []), "flags": a.get("flags", []), "findings": per_host.get(a["host"], []),
+        }
+        if http:
+            entry.update({"status": http["status"], "chain": http.get("chain", []), "url": http.get("url", ""), "title": http.get("title", ""),
+                          "tech": http.get("tech", []), "grade": http.get("grade"),
+                          "missing_headers": [k for k, v in (row.get("headers") or {}).items() if not v],
+                          "csp": [f"{i['severity'].lower()}: {i['issue']}" for i in row.get("csp_issues", []) if i["severity"] != "LOW"],
+                          "cookies": [f"{c['name']}: {', '.join(c['issues'])}" for c in row.get("cookies", []) if c["issues"]]})
+        if tls:
+            entry["tls"] = {k: tls.get(k) for k in ("issuer", "days_left", "valid", "error", "protocol")}
+            entry["tls_days"] = tls.get("days_left")
+        if a["host"] in shots:
+            entry["shot"] = image_id(shots[a["host"]][0])
+            entry["similar"] = shots[a["host"]][1]
+        data[a["host"]] = entry
+    return data
+
+
+# ---- summary blocks ----------------------------------------------------------------------------------
 def overview_block(result: dict[str, Any]) -> str:
     data = result.get("overview") or {}
     facts = "".join(f'<div class="fact"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>' for k, v in data.get("facts", []))
-    counters = "".join(f'<div class="counter"><b>{e(v)}</b>{e(k)}</div>' for k, v in (data.get("surface") or {}).items())
-    return f'<div class="facts">{facts}</div><div class="counters">{counters}</div>' if facts or counters else '<p class="empty">No data.</p>'
+    kpis = "".join(f'<div class="kpi"><b>{e(v)}</b><span>{e(k)}</span></div>' for k, v in (data.get("surface") or {}).items())
+    findings = result.get("findings", [])
+    counts = Counter(f["severity"] for f in findings)
+    total = sum(counts.values()) or 1
+    stack = "".join(f'<span style="width:{100 * counts[s] / total:.2f}%;background:var(--sev-{s.lower()})" title="{counts[s]} {s.lower()}"></span>'
+                    for s in SEVERITIES if counts[s])
+    legend = "".join(f'<span><i style="background:var(--sev-{s.lower()})"></i>{counts[s]} {s.lower()}</span>' for s in SEVERITIES if counts[s])
+    assets = result.get("assets") or []
+    statuses = Counter(status_class((a.get("http") or {}).get("status")) for a in assets if a.get("http"))
+    networks = Counter(a.get("network") for a in assets if a.get("network") and a.get("network_type") != "private")
+    tech = Counter(t for a in assets for t in (a.get("http") or {}).get("tech", []))
+    charts = []
+    if findings:
+        charts.append(f'<div><h3>Findings by severity</h3><div class="stack">{stack}</div><div class="legend">{legend}</div></div>')
+    if statuses:
+        order = ["2xx", "3xx", "4xx", "5xx"]
+        charts.append("<div><h3>Web responses</h3>" + bars([(k, statuses[k]) for k in order if statuses[k]]) + "</div>")
+    if networks:
+        charts.append("<div><h3>Hosting (hosts per network)</h3>" + bars(networks.most_common(6)) + "</div>")
+    if tech:
+        charts.append("<div><h3>Technologies</h3>" + bars(tech.most_common(8)) + "</div>")
+    body = (f'<div class="facts">{facts}</div>' if facts else "") + (f'<div class="kpis">{kpis}</div>' if kpis else "")
+    body += f'<div class="charts">{"".join(charts)}</div>' if charts else ""
+    return body or '<p class="empty">No data.</p>'
 
 
-def findings_block(findings: list[dict[str, Any]], scope: str) -> str:
+def findings_block(findings: list[dict[str, Any]], index: int, domain: str, host_names: list[str]) -> str:
     if not findings:
         return '<p class="ok">Nothing to report.</p>'
-    counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
-    buttons = "".join(f'<button class="sev" data-scope="{scope}" data-sev="{s}">{badge(s)} {n}</button>' for s, n in counts.items() if n)
-    rows = []
-    for f in findings:
-        detail = f'<div class="d">{e(f.get("detail", ""))}</div>' if f.get("detail") else ""
-        rows.append(f'<div class="finding" data-row data-sev="{e(f["severity"])}"><div>{badge(f["severity"])}</div>'
-                    f'<div class="mod">{e(f.get("module", ""))}</div><div><div class="t">{e(f["title"])}</div>{detail}</div></div>')
-    return (f'<div id="{scope}"><div class="toolbar">{buttons}<input class="filter" data-scope="{scope}" placeholder="Filter findings…" '
-            f'aria-label="Filter findings"></div>{"".join(rows)}</div>')
+    counts = Counter(f["severity"] for f in findings)
+    modules = Counter(f.get("module", "") for f in findings if f.get("module"))
+    sev_chips = "".join(f'<button type="button" class="chip" data-group="sev" data-value="{s}" aria-pressed="false">{s.lower()} {counts[s]}</button>'
+                        for s in SEVERITIES if counts[s])
+    mod_chips = "".join(f'<button type="button" class="chip" data-group="module" data-value="{e(m)}" aria-pressed="false">{e(m)}</button>'
+                        for m, _ in modules.most_common())
+    names = sorted(host_names, key=len, reverse=True)
+    groups = []
+    for severity in SEVERITIES:
+        items = [f for f in findings if f["severity"] == severity]
+        if not items:
+            continue
+        rows = []
+        for f in items:
+            hosts = finding_hosts(f, names)
+            host_links = ('<div class="hosts">' + " ".join(host_button(h, index) for h in hosts[:8])
+                          + (f' <span class="muted small">+{len(hosts) - 8} more</span>' if len(hosts) > 8 else "") + "</div>") if hosts else ""
+            command = reproduce(f, domain)
+            cmd = f'<div class="cmd"><code>{e(command)}</code>{copy_button(command)}</div>' if command else ""
+            detail = f'<div class="d">{e(f.get("detail", ""))}</div>' if f.get("detail") else ""
+            rows.append(f'<div class="finding" data-row data-sev="{e(severity)}" data-module="{e(f.get("module", ""))}">'
+                        f'<div>{badge(severity)}</div><div class="mod">{e(f.get("module", ""))}</div>'
+                        f'<div><div class="t">{e(f["title"])}</div>{detail}{host_links}{cmd}</div><div class="act"></div></div>')
+        opened = " open" if severity != "INFO" or len(findings) == len(items) else ""
+        groups.append(f'<details class="fgroup"{opened}><summary>{badge(severity)} <span class="muted">{len(items)}</span></summary>{"".join(rows)}</details>')
+    return (f'<div data-scope-root data-target="{index}"><div class="toolbar">{sev_chips}<span class="sep"></span>{mod_chips}'
+            f'<input data-filter type="search" placeholder="Filter findings…" aria-label="Filter findings"><span class="count"></span></div>'
+            f'{"".join(groups)}</div>')
 
 
-def assets_block(assets: list[dict[str, Any]], scope: str) -> str:
+def assets_block(assets: list[dict[str, Any]], index: int, domain: str) -> str:
     with_shots = any(a.get("screenshot") for a in assets)
-    rows = []
+    rows, attrs = [], []
     for a in assets:
         http = a.get("http") or {}
+        status = http.get("status")
         web = ""
         if http:
-            cls = "ok" if http["status"] < 300 else ("warn" if http["status"] < 400 else "bad")
-            grade = f' <span class="g{e(http.get("grade"))}">{e(http.get("grade"))}</span>' if http.get("grade") else ""
-            web = (f'<span class="nowrap"><span class="{cls}">{e(" → ".join(str(c) for c in http["chain"]))}</span>{grade}</span><br>'
-                   f'<a class="mono clip" href="{e(http["url"])}" title="{e(http["url"])}" rel="noreferrer noopener" target="_blank">'
-                   f'{e(http["url"].split("://", 1)[-1])}</a>')
-        title = e(http.get("title", "")) + (f'<br>{chips(http.get("tech", []))}' if http.get("tech") else "")
+            web = (f'<span class="status s{str(status)[0]}">{e(" → ".join(str(c) for c in http.get("chain", [])))}</span>'
+                   + (f'<div class="muted" title="Security headers grade">headers <span class="g{e(http.get("grade"))}">{e(http.get("grade"))}</span></div>'
+                      if http.get("grade") else ""))
+        title = (e(http.get("title", "")) + (f'<br>{chips(http.get("tech", [])[:4])}' if http.get("tech") else "")) if http else ""
         tls = a.get("tls") or {}
-        tls_cell = ""
-        if tls:
-            tls_cell = '<span class="bad">invalid</span>' if tls.get("valid") is False else f'{e(tls.get("issuer", ""))}<br><span class="muted">{e(tls.get("days_left"))} days</span>'
-        network = f'<span class="t-{e(a.get("network_type", ""))}">{e(a.get("network", ""))}</span>' + (f'<br><span class="muted">AS{e(a["asn"])}</span>' if a.get("asn") else "")
-        if a.get("ports"):
-            network += f'<br><span class="muted mono">{e(", ".join(map(str, a["ports"])))}</span>'
-        address = '<div class="ips mono">' + "".join(f"<div>{e(ip)}</div>" for ip in a["ips"][:4]) + (
-            f'<div class="muted">+{len(a["ips"]) - 4} more</div>' if len(a["ips"]) > 4 else "") + "</div>"
+        days = tls.get("days_left")
+        tls_cell = ('<span class="bad">invalid</span>' if tls.get("valid") is False else
+                    (f'<span class="{"bad" if days is not None and days < 14 else "warn" if days is not None and days < 30 else "muted"}">{e(days)} d</span>'
+                     if days is not None else "")) if tls else ""
+        network = (f'<span class="t-{e(a.get("network_type", ""))}">{e(a.get("network", ""))}</span>'
+                   + (f'<br><span class="muted small">AS{e(a["asn"])}</span>' if a.get("asn") else ""))
+        address = '<div class="ips mono">' + "".join(f"<div>{e(ip)}</div>" for ip in a["ips"][:3]) + (
+            f'<div class="muted">+{len(a["ips"]) - 3}</div>' if len(a["ips"]) > 3 else "") + "</div>"
         if a.get("cname"):
             address += f'<span class="muted mono clip" title="{e(a["cname"])}">→ {e(a["cname"])}</span>'
-        
         flags = "".join(chips([f], "risk" if f.startswith(RISKY) else "warn") for f in a["flags"])
-        row = [mono(a["host"]) + f'<br><span class="muted">{e(", ".join(a["sources"]))}</span>', address, network, web, title, tls_cell, flags]
+        row = [host_button(a["host"], index) + f'<div class="muted small">{e(", ".join(a["sources"]))}</div>', address, network,
+               web, title, tls_cell, flags]
         if with_shots:
-            uri = data_uri(a.get("screenshot"))
-            row.append(f'<img class="shot" src="{uri}" alt="screenshot of {e(a["host"])}" loading="lazy">' if uri else "")
+            row.append(img(a.get("screenshot"), "thumb", f"Screenshot of {a['host']}"))
         rows.append(row)
+        risky = any(f.startswith(RISKY) for f in a["flags"])
+        noise = "wildcard zone" in a["flags"] or a.get("network_type") == "private" or not a["ips"]
+        markers = " ".join(m for m, on in (("shot", bool(a.get("screenshot"))), ("risk", risky), ("cdn", a.get("network_type") == "cdn"), ("noise", noise)) if on)
+        attrs.append(f'data-host="{e(a["host"])}" data-status="{status_class(status) if http else "none"}" data-flags="{markers}"')
+    statuses = Counter(status_class((a.get("http") or {}).get("status")) if a.get("http") else "none" for a in assets)
+    status_chips = "".join(f'<button type="button" class="chip" data-group="status" data-value="{s}" aria-pressed="false">{s if s != "none" else "no web"} {statuses[s]}</button>'
+                           for s in ("2xx", "3xx", "4xx", "5xx", "none") if statuses[s])
+    toggles = "".join(f'<button type="button" class="chip" data-group="{g}" data-value="{v}" aria-pressed="false">{label}</button>'
+                      for g, v, label in (("require", "risk", "risk flags"), ("require", "shot", "with screenshot"), ("require", "cdn", "behind a CDN"),
+                                          ("hide", "noise", "hide noise")))
+    exports = ('<button type="button" data-export="csv">CSV</button><button type="button" data-export="urls">URLs</button>'
+               '<button type="button" data-export="hosts">Hosts</button>')
     headers = ["Host", "Address", "Network", "Web", "Title / technologies", "TLS", "Flags"] + (["Preview"] if with_shots else [])
-    return table(headers, rows, scope, True, cls="assets")
+    head = "".join(f'<th scope="col" data-sortable>{h}</th>' for h in headers)
+    body = "".join(f"<tr data-row {a}>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r, a in zip(rows, attrs))
+    return (f'<div data-scope-root data-target="{index}" data-name="{e(domain)}"><div class="toolbar">'
+            f'<input data-filter type="search" placeholder="Filter hosts…" aria-label="Filter hosts">{status_chips}<span class="sep"></span>{toggles}'
+            f'<span class="sep"></span>{exports}<span class="count"></span></div>'
+            f'<table class="assets"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
 
 
-# ---- detail sections ---------------------------------------------------------------------
+def gallery_block(data: dict[str, Any], index: int) -> tuple[str, str]:
+    shots = data.get("shots", [])
+    taken = [x for x in shots if x.get("file")]
+    if data.get("error"):
+        return "unavailable", f'<p class="bad">{e(data["error"])}</p>'
+    figures = []
+    for x in taken:
+        picture = img(x.get("thumb") or x["file"], "", f"Screenshot of {x['host']}")
+        if not picture:
+            continue
+        similar = x.get("similar", [])
+        status = x.get("status")
+        status_html = f'<span class="status s{str(status)[0]}">{e(status)}</span>' if status else ""
+        partial = '<span class="muted">partial capture</span>' if x.get("partial") else ""
+        also = (f'<details class="small"><summary class="warn">+{len(similar)} identical host(s)</summary>'
+                + " ".join(host_button(h, index) for h in similar) + "</details>") if similar else ""
+        figures.append(f'<figure data-row data-host="{e(x["host"])}" data-status="{status_class(status)}" '
+                       f'data-search="{e(" ".join([x["host"], x.get("title", ""), *similar]))}">{picture}<figcaption>'
+                       f'<span>{host_button(x["host"], index)} {status_html}</span>'
+                       f'<span class="title" title="{e(x.get("title", ""))}">{e(x.get("title", "")) or "&nbsp;"}</span>'
+                       f'{partial}{also}</figcaption></figure>')
+    statuses = Counter(status_class(x.get("status")) for x in taken)
+    status_chips = "".join(f'<button type="button" class="chip" data-group="status" data-value="{s}" aria-pressed="false">{s} {statuses[s]}</button>'
+                           for s in ("2xx", "3xx", "4xx", "5xx") if statuses[s])
+    notes = ""
+    if data.get("not_captured_limit"):
+        notes += f'<p class="warn">{data["not_captured_limit"]} more distinct page(s) were not captured because of --shot-limit.</p>'
+    if data.get("backend") == "chromium-cli":
+        notes += '<p class="warn">Captured with command-line Chromium: requests to private addresses were not filtered.</p>'
+    if data.get("warning"):
+        notes += f'<p class="warn">{e(data["warning"])}</p>'
+    if data.get("note"):
+        notes += f'<p class="muted small">{e(data["note"])}</p>'
+    failed = [x for x in shots if not x.get("file")]
+    if failed:
+        notes += "<h3>Not captured</h3>" + "".join(f'<div class="muted small">{e(x["host"])}: {e(x.get("error", "failed"))}</div>' for x in failed)
+    body = (f'<div data-scope-root data-target="{index}"><div class="toolbar"><input data-filter type="search" placeholder="Filter screenshots…" '
+            f'aria-label="Filter screenshots">{status_chips}<span class="count"></span></div><div class="gallery">{"".join(figures)}</div></div>'
+            if figures else '<p class="empty">No screenshot.</p>') + notes
+    grouped = sum(len(x.get("similar", [])) for x in shots)
+    return f'{len(taken)} distinct pages · {grouped} identical hosts grouped · {data.get("backend", "")}', body
+
+
+# ---- module details -----------------------------------------------------------------------------------
 def _records(data: dict[str, Any]) -> tuple[str, str]:
     rows = [[f"<b>{e(t)}</b>", e(r.get("ttl", "")), "<br>".join(mono(v) for v in r["records"])] for t, r in data.items() if r.get("records")]
     empty = [t for t, r in data.items() if r.get("status") == "NOERROR"]
@@ -480,36 +895,6 @@ def _js(data: dict[str, Any], scope: str) -> tuple[str, str]:
     return f'{data.get("analysed", 0)} files · {len(data.get("endpoints", []))} endpoints · {len(data.get("secrets", []))} secrets', out or '<p class="empty">Nothing found.</p>'
 
 
-def _screenshots(data: dict[str, Any]) -> tuple[str, str]:
-    shots = data.get("shots", [])
-    taken = [x for x in shots if x.get("file")]
-    if data.get("error"):
-        return "unavailable", f'<p class="bad">{e(data["error"])}</p>'
-    figures = []
-    for x in taken:
-        uri = data_uri(x.get("thumb") or x["file"])
-        if not uri:
-            continue
-        status = f' · {e(x["status"])}' if x.get("status") else ""
-        similar = x.get("similar", [])
-        also = (f'<br><span class="warn" title="{e(", ".join(similar))}">+{len(similar)} identical host(s): '
-                f'{e(", ".join(similar[:3]))}{" …" if len(similar) > 3 else ""}</span>') if similar else ""
-        figures.append(f'<figure><img class="shot" src="{uri}" alt="screenshot of {e(x["host"])}" loading="lazy">'
-                       f'<figcaption><b>{e(x["host"])}</b><span class="muted">{e(x.get("title", ""))}{status}'
-                       f'{" · partial" if x.get("partial") else ""}</span>{also}</figcaption></figure>')
-    notes = ""
-    if data.get("not_captured_limit"):
-        notes += f'<p class="warn">{data["not_captured_limit"]} more distinct page(s) were not captured because of --shot-limit.</p>'
-    if data.get("backend") == "chromium-cli":
-        notes += '<p class="warn">Captured with command-line Chromium: requests to private addresses were not filtered.</p>'
-    failed = [x for x in shots if not x.get("file")]
-    if failed:
-        notes += "<h3>Not captured</h3>" + "".join(f'<div class="muted">{e(x["host"])}: {e(x.get("error", "failed"))}</div>' for x in failed)
-    body = (f'<div class="gallery">{"".join(figures)}</div>' if figures else '<p class="empty">No screenshot.</p>') + notes
-    grouped = sum(len(x.get("similar", [])) for x in shots)
-    return f'{len(taken)} distinct pages · {grouped} identical hosts grouped · {data.get("backend", "")}', body
-
-
 def _buckets(data: dict[str, Any]) -> tuple[str, str]:
     rows = [[e(b["provider"]), mono(b["name"]), f'<span class="{"bad" if b["state"] == "PUBLIC LIST" else "muted"}">{e(b["state"])}</span>',
              e(b.get("source", "")), mono(b["url"])] for b in sorted(data.get("found", []), key=lambda b: (b.get("source") != "referenced by the target", b["state"] != "PUBLIC LIST", b["name"]))]
@@ -577,6 +962,9 @@ def _diff(data: dict[str, Any]) -> tuple[str, str]:
 
 
 # ---- page assembly -----------------------------------------------------------------------
+
+
+# ---- page assembly -----------------------------------------------------------------------------------
 SECTIONS: list[tuple[str, str, str, Any, bool]] = [  # group, key, title, renderer, renderer takes a scope id
     ("DNS", "records", "DNS records", _records, False), ("DNS", "intel", "Services seen in DNS", _intel, False),
     ("DNS", "srv", "SRV & well-known names", _srv, False), ("DNS", "propagation", "Propagation", _propagation, False),
@@ -589,33 +977,38 @@ SECTIONS: list[tuple[str, str, str, Any, bool]] = [  # group, key, title, render
     ("Discovery", "related", "Related domains", _related, False),
     ("Infrastructure", "ips", "Networks & IPs", _ips, True), ("Infrastructure", "netblocks", "Organisation netblocks", _netblocks, True),
     ("Infrastructure", "cloud", "Cloud tenants & SaaS", _cloud, False), ("Infrastructure", "buckets", "Cloud buckets", _buckets, False),
-    ("Web", "screenshots", "Screenshots", _screenshots, False), ("Web", "http", "Web details", _http, True),
-    ("Web", "js", "JavaScript", _js, True),
+    ("Web", "http", "Web details", _http, True), ("Web", "js", "JavaScript", _js, True),
     ("Registration", "whois", "Registration", _whois, False),
 ]
 
 
-def _target(result: dict[str, Any], index: int) -> tuple[str, str]:
+def _target(result: dict[str, Any], index: int) -> tuple[str, str, dict[str, Any]]:
     p = f"t{index}-"
+    domain = result["target"]
     findings = result.get("findings", [])
     assets = result.get("assets") or []
-    counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
-    sev_row = "".join(f"{badge(s)} {n}&nbsp;&nbsp;" for s, n in counts.items() if n)
-    nav = [f'<div class="target">{e(result["target"])}</div><div class="group">Summary</div>',
-           f'<a class="nav" href="#{p}overview">Overview</a>',
-           f'<a class="nav" href="#{p}findings">Findings <span>{len(findings)}</span></a>']
-    parts = [f'<header class="page" id="{p}top"><div><h1>{e(result["target"])}</h1>'
+    hosts = hosts_data(result)
+    counts = Counter(f["severity"] for f in findings)
+    sev_row = " ".join(f'{badge(s)} <span class="muted">{counts[s]}</span>' for s in SEVERITIES if counts[s])
+    nav = [f'<div class="target">{e(domain)}</div><div class="group">Summary</div>', f'<a href="#{p}overview">Overview</a>',
+           f'<a href="#{p}findings">Findings <span>{len(findings)}</span></a>']
+    parts = [f'<header class="page" id="{p}top"><div><h1>{e(domain)}</h1>'
              f'<div class="meta">{e(result.get("started", "")[:16].replace("T", " "))} UTC · resolver {e(", ".join(result.get("resolver", [])[:2]))}'
-             f'{" · NXDOMAIN" if result.get("exists") is False else ""}</div></div><div class="sevrow">{sev_row}</div></header>',
+             f'{" · domain does not exist (NXDOMAIN)" if result.get("exists") is False else ""}</div></div><div>{sev_row}</div></header>',
              card(f"{p}overview", "Overview", "", overview_block(result), collapsible=False),
-             card(f"{p}findings", "Findings", f"{len(findings)} total", findings_block(findings, f"{p}f"), collapsible=False)]
+             card(f"{p}findings", "Findings", f"{len(findings)} total · click a host to see everything about it",
+                  findings_block(findings, index, domain, list(hosts)), collapsible=False)]
     if assets:
-        nav.append(f'<a class="nav" href="#{p}assets">Assets <span>{len(assets)}</span></a>')
+        nav.append(f'<a href="#{p}assets">Assets <span>{len(assets)}</span></a>')
         parts.append(card(f"{p}assets", "Assets", f'{len(assets)} hosts · {sum(1 for a in assets if a.get("http"))} web services',
-                          assets_block(assets, f"{p}a"), collapsible=False))
+                          assets_block(assets, index, domain), collapsible=False))
+    if "screenshots" in result:
+        note, body = gallery_block(result["screenshots"], index)
+        nav.append(f'<a href="#{p}screenshots">Screenshots <span>{sum(1 for x in result["screenshots"].get("shots", []) if x.get("file"))}</span></a>')
+        parts.append(card(f"{p}screenshots", "Screenshots", note, body, open_=True))
     if "diff" in result:
         note, body = _diff(result["diff"])
-        nav.append(f'<a class="nav" href="#{p}diff">Changes</a>')
+        nav.append(f'<a href="#{p}diff">Changes</a>')
         parts.append(card(f"{p}diff", "Changes since last scan", note, body, open_=True))
     group = ""
     for grp, key, title, renderer, scoped in SECTIONS:
@@ -625,19 +1018,39 @@ def _target(result: dict[str, Any], index: int) -> tuple[str, str]:
         if grp != group:
             nav.append(f'<div class="group">{e(grp)}</div>')
             group = grp
-        nav.append(f'<a class="nav" href="#{p}{key}">{e(title)}</a>')
+        nav.append(f'<a href="#{p}{key}">{e(title)}</a>')
         has_robots = key == "http" and any((o.get("robots") or {}).get("raw") for o in (result[key].get("extras") or {}).get("origins", []))
-        parts.append(card(f"{p}{key}", title, note, body, open_=(key == "screenshots" or has_robots)))
-    return "".join(nav), "".join(parts)
+        parts.append(card(f"{p}{key}", title, note, body, open_=has_robots))
+    return "".join(nav), "".join(parts), hosts
+
+
+def _json_script(element_id: str, data: Any) -> str:
+    # "</" would close the script element early: "\/" is a valid JSON escape for "/".
+    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return f'<script type="application/json" id="{element_id}">{payload}</script>'
 
 
 def render(results: list[dict[str, Any]]) -> str:
+    _IMAGE_IDS.clear()
+    _IMAGE_DATA.clear()
     title = results[0]["target"] if len(results) == 1 else f"{len(results)} targets"
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    navs, bodies = zip(*(_target(r, i) for i, r in enumerate(results))) if results else ((), ())
-    aside = (f'<aside><div class="brand">DNSpector</div><div class="ver">v{e(__version__)} · {e(generated)}</div>{"".join(navs)}'
-             f'<button class="expand" type="button" data-open="0">Expand all</button><button class="theme" type="button">Toggle theme</button></aside>')
+    navs, bodies, hosts = [], [], {}
+    for index, result in enumerate(results):
+        nav, body, host_data = _target(result, index)
+        navs.append(nav)
+        bodies.append(body)
+        hosts[str(index)] = host_data
+    aside = (f'<aside class="nav" aria-label="Sections"><div class="brand">DNSpector<small>v{e(__version__)} · {e(generated)}</small></div>'
+             f'{"".join(navs)}</aside>')
+    topbar = ('<div class="topbar"><label class="search"><span class="sr-only" hidden>Search the report</span>'
+              '<input id="global-search" type="search" placeholder="Search hosts, findings, records…" aria-label="Search the whole report">'
+              '<kbd>Ctrl K</kbd></label><span class="spacer"></span>'
+              '<button type="button" id="expand" data-open="0">Expand all</button><button type="button" id="theme">Theme</button></div>')
+    drawer = ('<div class="overlay" id="overlay"></div><aside class="drawer" id="drawer" aria-label="Host details"><header><h2></h2>'
+              '<span class="spacer" style="flex:1"></span><button type="button" class="close" aria-label="Close">Close</button></header>'
+              '<div class="body"></div></aside><div id="lightbox" role="dialog" aria-label="Screenshot"><img alt=""></div>')
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>DNSpector · {e(title)}</title><style>{CSS}</style></head><body><div class="layout">{aside}'
-            f'<main>{"<hr>".join(bodies)}</main></div><div id="lightbox" role="dialog" aria-label="Screenshot"><img alt=""></div>'
-            f'<script>{JS}</script></body></html>')
+            f'<title>DNSpector · {e(title)}</title><style>{CSS}</style></head><body><div class="app">{aside}<main>{topbar}'
+            f'<div class="content">{"<hr>".join(bodies)}</div></main></div>{drawer}'
+            f'{_json_script("hosts-data", hosts)}{_json_script("shots-data", _IMAGE_DATA)}<script>{JS}</script></body></html>')

@@ -15,7 +15,7 @@ import requests
 from dnspector import wayback
 from dnspector.resolver import query
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.6; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.7; +https://github.com/noobosaurus-r3x/DNSpector)"
 HTTP_TIMEOUT = 20
 
 Source = Callable[[str, requests.Session, float], set[str]]

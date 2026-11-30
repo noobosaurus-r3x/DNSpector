@@ -40,7 +40,19 @@ While the scan runs, each module prints one progress line on stderr. The report 
 3. **Assets**: one row per host, merging addresses, network, web status, title, technologies, TLS and risk flags.
 4. **Module details**: compact by default, complete with `-v`.
 
-The same structure is used for plain text (`-o report.txt`), JSON (`--json`) and the self-contained HTML report (`--html`), which adds a grouped sidebar, severity and text filters on findings and assets, and collapsible details. With `--diff`, each scan is saved and compared with the previous one (new subdomains, records, IPs, web services, findings).
+The same structure is used for plain text (`-o report.txt`), JSON (`--json`) and the self-contained HTML report (`--html`). With `--diff`, each scan is saved and compared with the previous one (new subdomains, records, IPs, web services, findings).
+
+### HTML report
+
+The HTML report is a single file with no external resources, so it opens offline and can be shared as is. It follows the system light or dark theme, and the Theme button overrides it.
+
+- **Host panel.** Clicking a host anywhere opens a side panel with its addresses, network, web status, missing headers, TLS, findings and screenshot.
+- **Assets table.** Every column sorts on click. Filters cover text, HTTP status, risk flags, screenshots and CDN, and "hide noise" drops wildcard, private and unresolved names.
+- **Exports.** The assets table downloads as CSV, a list of URLs or a list of hosts, respecting the active filters.
+- **Findings.** Findings are grouped by severity, with informational ones folded. Module chips filter them, hosts link to their panel, and a Copy button gives the command that checks each one again (`dig`, `curl`, `whois`).
+- **Overview charts.** Small bar charts show findings by severity, web responses, hosting networks and technologies.
+- **Screenshots.** The gallery filters by text and status, and hosts showing the same page are grouped under one capture. Each image is embedded once, however many places show it.
+- **Search.** `Ctrl+K` or `/` searches every table and opens the sections that match. `Esc` closes the panel, the image viewer and the search.
 
 None of the modules needs an API key.
 
@@ -100,7 +112,7 @@ cat scope.txt | dnspector -c --json
 | `--diff` / `--save` | Compare with the last saved scan, or just save it. History lives in `~/.local/share/dnspector/scans` (`--state-dir`), readable by you only. |
 | `--perm-limit N` / `--walk-limit N` / `--ptr-limit N` | Caps for `-P`, `-zw` and `-N`. |
 | `--no-verify-takeover` | In `-c`, do not fetch pages to confirm takeover fingerprints. |
-| `--html FILE` | Write a self-contained HTML report (no external assets, light and dark theme, filterable tables). |
+| `--html FILE` | Write a self-contained HTML report: host panel, sortable and filterable tables, exports, copyable commands, search. See [HTML report](#html-report). |
 | `--http-limit N` | Optional cap on hosts probed by `-H`. No limit by default (`0`); set one for huge scopes or programs with strict rate limits. The report says when a cap left hosts out. |
 | `--no-internetdb` | Do not send IPs to Shodan InternetDB in `-i`. |
 | `--dkim-selectors a,b` | Extra DKIM selectors to try before the built-in list. |
@@ -160,7 +172,7 @@ www.zonetransfer.me       167.172.5.31     DigitalOcean   400 F
 - Takeover confirmations come from community fingerprints. Always verify by hand before reporting.
 - `-J` never prints a full secret, only its first and last characters. Validate a key only if the program rules allow it.
 - `-B` and `-R` guess names from the brand: a bucket or a domain named after the target does not prove ownership.
-- `-S` runs a real browser on the target's pages. Playwright blocks sub-requests to private, loopback and link-local addresses and uses a throwaway context per page. The Chromium fallback uses a throwaway profile but cannot filter sub-requests, which the report states. The HTML report embeds images and never contains local file paths; the JSON output does list where images were saved.
+- `-S` runs a real browser on the target's pages. Playwright blocks sub-requests to private, loopback and link-local addresses and uses a throwaway context per page. The Chromium fallback uses a throwaway profile but cannot filter sub-requests, which the report states. The HTML report embeds images and never contains local file paths; the JSON output does list where images were saved. On some distributions, Playwright's bundled Chromium cannot load the system fonts and renders pages without text. DNSpector detects this at launch and switches to the system Chromium or Chrome, still driven by Playwright; if no browser renders text, the report says so and suggests installing fonts such as `fonts-liberation`.
 - Some public resolvers geo-block certain countries and answer REFUSED. Propagation reports this instead of treating it as a DNS problem.
 
 ## Development

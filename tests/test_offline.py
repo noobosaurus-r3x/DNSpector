@@ -910,5 +910,101 @@ class HtmlReport(unittest.TestCase):
         self.assertIn('id="t0-records"', page)
 
 
+class HtmlInteractive(unittest.TestCase):
+    def test_finding_hosts_matches_whole_names_only(self):
+        hosts = ["api.example.com", "example.com"]
+        finding = {"title": "Dangling CNAME: api.example.com -> gone.herokuapp.com", "detail": "seen from example.com.evil.io"}
+        self.assertEqual(html_report.finding_hosts(finding, hosts), ["api.example.com"])
+        both = {"title": "2 host(s) without HTTPS", "detail": "api.example.com, example.com."}
+        self.assertEqual(html_report.finding_hosts(both, hosts), ["api.example.com", "example.com"])
+
+    def test_reproduce_commands(self):
+        axfr = {"title": "Zone transfer allowed on ns1.example.com (192.0.2.53)", "detail": ""}
+        self.assertEqual(html_report.reproduce(axfr, "example.com"), "dig AXFR example.com @192.0.2.53")
+        self.assertEqual(html_report.reproduce({"title": "No DMARC record", "detail": ""}, "example.com"), "dig +short TXT _dmarc.example.com")
+        favicon = {"title": "Favicon fingerprint", "detail": "Shodan: http.favicon.hash:-123456"}
+        self.assertEqual(html_report.reproduce(favicon, "example.com"), "http.favicon.hash:-123456")
+        self.assertIsNone(html_report.reproduce({"title": "Something else", "detail": ""}, "example.com"))
+
+    def _result(self, tmp):
+        image = f"{tmp}/www.example.com.jpg"
+        with open(image, "wb") as handle:
+            handle.write(b"\xff\xd8\xff\xe0fake-jpeg")
+        web = {"status": 200, "chain": [301, 200], "url": "https://www.example.com/", "title": "</script><b>x", "tech": ["nginx"], "grade": "C"}
+        assets_rows = [
+            {"host": "www.example.com", "ips": ["192.0.2.10"], "flags": [], "sources": ["crt.sh"], "network": "Acme", "network_type": "cloud",
+             "http": web, "screenshot": image},
+            {"host": "web2.example.com", "ips": ["192.0.2.11"], "flags": [], "sources": ["crt.sh"], "http": dict(web), "screenshot": image},
+        ]
+        return {"target": "example.com", "resolver": [], "started": "", "assets": assets_rows,
+                "findings": [{"severity": "LOW", "title": "Weak headers on www.example.com", "detail": ""}],
+                "http": {"hosts": [{"host": "www.example.com", "headers": {"strict-transport-security": None, "x-frame-options": "DENY"}}]},
+                "screenshots": {"backend": "playwright", "dir": tmp,
+                                "shots": [{"host": "www.example.com", "file": image, "status": 200, "similar": ["web2.example.com"]}]}}
+
+    def test_hosts_data_feeds_the_panel(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            html_report._IMAGE_IDS.clear()
+            html_report._IMAGE_DATA.clear()
+            data = html_report.hosts_data(self._result(tmp))
+        www = data["www.example.com"]
+        self.assertEqual((www["status"], www["chain"], www["grade"]), (200, [301, 200], "C"))
+        self.assertEqual(www["missing_headers"], ["strict-transport-security"])
+        self.assertEqual(www["findings"], [{"severity": "LOW", "title": "Weak headers on www.example.com"}])
+        self.assertEqual(www["shot"], data["web2.example.com"]["shot"])  # grouped hosts share one image
+        self.assertEqual(data["web2.example.com"]["findings"], [])
+
+    def test_render_embeds_each_image_once_and_escapes_json(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            page = html_report.render([self._result(tmp)])
+        self.assertEqual(page.count("data:image/jpeg;base64,"), 1)  # used by 2 rows, the gallery and the panel
+        self.assertIn('data-shot="i1"', page)
+        self.assertNotIn("</script><b>x", page)  # a page title cannot close the JSON block
+        self.assertIn("&lt;/script&gt;&lt;b&gt;x", page)
+        self.assertIn('id="hosts-data"', page)
+        self.assertIn('data-export="csv"', page)
+
+    def test_screenshot_browser_falls_back_when_text_is_missing(self):
+        import asyncio
+
+        class Browser:
+            def __init__(self, name):
+                self.name, self.closed = name, False
+
+            async def close(self):
+                self.closed = True
+
+        launched = []
+
+        class Chromium:
+            async def launch(self, **kwargs):
+                launched.append(Browser("system" if kwargs.get("executable_path") else "bundled"))
+                return launched[-1]
+
+        class P:
+            chromium = Chromium()
+
+        async def renders(browser):
+            return browser.name == "system"
+
+        with mock.patch.object(screenshots, "_text_renders", renders), \
+             mock.patch.object(screenshots, "chromium_binary", lambda: "/usr/bin/chromium"):
+            browser, info = asyncio.run(screenshots._launch_with_text(P(), RuntimeError))
+        self.assertEqual(browser.name, "system")
+        self.assertTrue(launched[0].closed)
+        self.assertIn("note", info)
+        self.assertNotIn("/usr/bin/chromium", str(info))  # no local paths in the report
+
+        async def never(browser):
+            return False
+
+        with mock.patch.object(screenshots, "_text_renders", never), \
+             mock.patch.object(screenshots, "chromium_binary", lambda: None):
+            browser, info = asyncio.run(screenshots._launch_with_text(P(), RuntimeError))
+        self.assertIn("warning", info)
+
+
 if __name__ == "__main__":
     unittest.main()

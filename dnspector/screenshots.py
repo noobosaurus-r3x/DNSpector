@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.6"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.7"
 VIEWPORT = {"width": 1280, "height": 800}
 CHROMIUM_NAMES = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome")
 CHROMIUM_FLAGS = ["--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--disable-background-networking",
@@ -100,7 +100,48 @@ def playwright_available() -> bool:
     return True
 
 
-async def _playwright_run(targets: list[dict[str, str]], out: Path, timeout: float, concurrency: int) -> list[dict[str, Any]]:
+async def _text_renders(browser: Any) -> bool:
+    """Some distributions ship fonts the bundled Chromium cannot load: every capture would then be text-less."""
+    page = await browser.new_page()
+    try:
+        await page.set_content("<span id=probe style='font:16px sans-serif'>DNSpector font check</span>")
+        width = await page.evaluate("document.getElementById('probe').getBoundingClientRect().width")
+    finally:
+        await page.close()
+    return width > 0
+
+
+async def _launch_with_text(p: Any, error_type: type) -> tuple[Any, dict[str, str]]:
+    """Playwright's Chromium first; the system Chromium/Chrome (still driven by Playwright) if it renders no text."""
+    args = ["--no-first-run", "--disable-background-networking"]
+    system = chromium_binary()
+    browser = None
+    try:
+        browser = await p.chromium.launch(headless=True, args=args)
+        if await _text_renders(browser):
+            return browser, {"browser": "Playwright Chromium"}
+    except error_type:
+        browser = None
+    name = "Playwright Chromium"
+    if system:
+        fallback = await p.chromium.launch(headless=True, args=args, executable_path=system)
+        if await _text_renders(fallback):
+            if browser:
+                await browser.close()
+            return fallback, {"browser": "system Chromium",
+                              "note": "Playwright's own Chromium rendered no text (missing fonts), the system browser was used instead"}
+        if browser is None:
+            browser, name = fallback, "system Chromium"
+        else:
+            await fallback.close()
+    if browser is None:
+        raise RuntimeError("no Chromium could be started by Playwright")
+    return browser, {"browser": name,
+                     "warning": "the browser renders no text (fonts missing): captures will lack text; install fonts such as fonts-liberation"}
+
+
+async def _playwright_run(targets: list[dict[str, str]], out: Path, timeout: float, concurrency: int,
+                          meta: dict[str, Any]) -> list[dict[str, Any]]:
     from playwright.async_api import Error as PlaywrightError
     from playwright.async_api import async_playwright
 
@@ -108,13 +149,8 @@ async def _playwright_run(targets: list[dict[str, str]], out: Path, timeout: flo
     loop = asyncio.get_running_loop()
     results: list[dict[str, Any]] = []
     async with async_playwright() as p:
-        try:
-            browser = await p.chromium.launch(headless=True, args=["--no-first-run", "--disable-background-networking"])
-        except PlaywrightError:
-            system = next((shutil.which(n) for n in CHROMIUM_NAMES if shutil.which(n)), None)
-            if not system:
-                raise
-            browser = await p.chromium.launch(headless=True, executable_path=system)
+        browser, notes = await _launch_with_text(p, PlaywrightError)
+        meta.update(notes)
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
         async def shoot(target: dict[str, str]) -> dict[str, Any]:
@@ -239,7 +275,9 @@ def capture(targets: list[dict[str, str]], domain: str, out_dir: str | None = No
         result["backend"] = "playwright"
         result["private_requests"] = "blocked"
         try:
-            result["shots"] = asyncio.run(_playwright_run(targets, out, timeout, concurrency))
+            notes: dict[str, Any] = {}
+            result["shots"] = asyncio.run(_playwright_run(targets, out, timeout, concurrency, notes))
+            result.update(notes)
         except Exception as exc:  # Playwright installed but its browser is missing or broken
             result["playwright_error"] = str(exc).splitlines()[0][:200]
             use_playwright = False

@@ -14,7 +14,7 @@ from typing import Any
 import requests
 
 CDX = "https://web.archive.org/cdx/search/cdx"
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.6; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.7; +https://github.com/noobosaurus-r3x/DNSpector)"
 RETRY_STATUS = {429, 500, 502, 503, 504}
 
 _cache: dict[str, dict[str, Any]] = {}

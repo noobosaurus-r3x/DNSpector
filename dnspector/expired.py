@@ -12,7 +12,7 @@ import requests
 from dnspector.email_security import find_spf
 from dnspector.resolver import query, registrable_domain
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.6; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.7; +https://github.com/noobosaurus-r3x/DNSpector)"
 IMPACT = {
     "NS": ("HIGH", "whoever registers it controls DNS answers for the delegated zone"),
     "SPF include": ("HIGH", "whoever registers it can publish an SPF record that authorises their own mail servers"),
