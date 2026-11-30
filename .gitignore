@@ -13,3 +13,7 @@ venv/
 *.txt
 !requirements.txt
 reports/
+*.png
+*.jpg
+*.jpeg
+*.webp

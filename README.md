@@ -26,6 +26,7 @@ DNSpector queries DNS directly through `dnspython` (no `dig` subprocess), checks
 | Netblocks | `-N` | Finds the organisation's own ranges from SPF `ip4`/`ip6`, whois owners (RIPEstat) and ASNs named after the brand, then sweeps PTR records over them. |
 | Cloud buckets | `-B` | S3, Google Cloud Storage, Azure Blob and DigitalOcean Spaces buckets named after the brand or seen in JavaScript. Records only whether they exist and are listable; nothing is downloaded. |
 | JavaScript | `-J` | Scripts loaded by the probed pages: API endpoints, hostnames, cloud storage, secrets (AWS, Stripe, GitHub, Slack, SendGrid, private keys... always masked) and exposed source maps. Implies `-H`. |
+| Screenshots | `-S` | Captures every web service found by `-H`. Uses Playwright when installed, with every request to private or loopback addresses blocked, and falls back to headless Chromium otherwise. Images go to `~/.local/share/dnspector/screenshots` and are embedded in the HTML report as thumbnails. Implies `-H`. |
 | Related domains | `-R` | Other root domains of the organisation: certificates issued to the same organisation (crt.sh) and the brand on ~30 TLDs, with ownership evidence (identical nameservers, shared MX or IP). |
 | Archived URLs | `-U` | Wayback Machine URLs sorted into sensitive files (`.env`, `.sql`, `.bak`...), admin and debug paths, API paths and interesting parameter names. |
 | Posture checks | `-c` | Wildcard DNS, DNSSEC chain (DS vs DNSKEY), nameserver health (lame delegation, authoritative flag, SOA serial drift, parent/child NS mismatch), open recursion on authoritative servers, reverse DNS, deprecated DNSSEC algorithms, SHA-1-only DS and signatures about to expire. Takeovers: CNAME confirmation (NXDOMAIN on a claimable service or the provider's "unclaimed" page, ~55 services), broken sub-zone delegations and NS takeover candidates on Route 53, Azure, DigitalOcean, Google Cloud DNS and others, and referenced domains (CNAME, MX, NS, SPF include, DMARC reports, SRV) that are unregistered. |
@@ -50,6 +51,7 @@ git clone https://github.com/noobosaurus-r3x/DNSpector
 cd DNSpector
 pip install .            # installs the `dnspector` command
 pip install '.[whois]'   # optional WHOIS fallback
+pip install '.[screenshots]' && playwright install chromium   # optional, for -S
 ```
 
 Running from the checkout without installing also works:
@@ -93,7 +95,8 @@ cat scope.txt | dnspector -c --json
 | `-n NS` | Resolver or nameserver to query (IP or hostname). |
 | `-iL FILE` | Read targets from a file. `*.` prefixes and comments are handled. |
 | `-a` | Run every light module. |
-| `-A` | `-a` plus permutations, netblocks, buckets and JavaScript. Brute force stays separate: add `-b` explicitly. |
+| `-A` | `-a` plus permutations, netblocks, buckets, JavaScript and screenshots. Brute force stays separate: add `-b` explicitly. |
+| `--shot-limit N` / `--screenshots-dir DIR` / `--screenshot-backend` | Caps and storage for `-S`; the backend is `auto` (Playwright first), `playwright` or `cli`. |
 | `--diff` / `--save` | Compare with the last saved scan, or just save it. History lives in `~/.local/share/dnspector/scans` (`--state-dir`), readable by you only. |
 | `--perm-limit N` / `--walk-limit N` / `--ptr-limit N` | Caps for `-P`, `-zw` and `-N`. |
 | `--no-verify-takeover` | In `-c`, do not fetch pages to confirm takeover fingerprints. |
@@ -157,6 +160,7 @@ www.zonetransfer.me       167.172.5.31     DigitalOcean   400 F
 - Takeover confirmations come from community fingerprints. Always verify by hand before reporting.
 - `-J` never prints a full secret, only its first and last characters. Validate a key only if the program rules allow it.
 - `-B` and `-R` guess names from the brand: a bucket or a domain named after the target does not prove ownership.
+- `-S` runs a real browser on the target's pages. Playwright blocks sub-requests to private, loopback and link-local addresses and uses a throwaway context per page. The Chromium fallback uses a throwaway profile but cannot filter sub-requests, which the report states. The HTML report embeds images and never contains local file paths; the JSON output does list where images were saved.
 - Some public resolvers geo-block certain countries and answer REFUSED. Propagation reports this instead of treating it as a DNS problem.
 
 ## Development
@@ -199,6 +203,7 @@ dnspector/
   related.py         related root domains
   archive.py         Wayback Machine URL analysis
   assets.py          consolidated host view and overview
+  screenshots.py     Playwright / headless Chromium captures
   term.py            terminal renderer (rich)
   html_report.py     self-contained HTML report
   output.py          JSON serialisation

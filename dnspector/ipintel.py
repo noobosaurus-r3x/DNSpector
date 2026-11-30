@@ -15,7 +15,7 @@ import requests
 
 from dnspector.resolver import query, system_resolver, txt_strings
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.3; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.4; +https://github.com/noobosaurus-r3x/DNSpector)"
 
 # ASN -> network type. "cdn" = reverse proxy hiding the origin; "cloud" = hosting that is often the origin.
 CDN_ASNS = {

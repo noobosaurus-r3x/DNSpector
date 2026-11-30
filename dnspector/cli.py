@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from dnspector import __version__, output
-from dnspector import (archive, assets, bruteforce, buckets, checks, cloud, delegations, email_security, expired, history,
+from dnspector import (archive, assets, bruteforce, buckets, checks, cloud, delegations, email_security, expired, history, screenshots,
                        html_report, http_probe, intel, ipintel, js_analysis, netblocks, permutations, propagation, records,
                        related, subdomains, web_extras, wellknown, whois_lookup, zone_transfer, zone_walk)
 from dnspector.resolver import ResolverError, build_resolver, normalize_domain, query
@@ -64,6 +64,8 @@ def build_parser() -> argparse.ArgumentParser:
     modules.add_argument("-J", "--js", action="store_true", help="analyse JavaScript: endpoints, hosts, buckets, secrets, source maps (implies -H)")
     modules.add_argument("-R", "--related", action="store_true", help="related root domains (certificate organisation, other TLDs)")
     modules.add_argument("-U", "--urls", action="store_true", help="archived URLs: sensitive files, admin paths, parameters")
+    modules.add_argument("-S", "--screenshots", action="store_true",
+                         help="screenshot every web service (Playwright, or headless Chromium as a fallback; implies -H)")
     modules.add_argument("-i", "--ip-intel", action="store_true",
                          help="ASN/org/country per IP, CDN vs origin, open ports from Shodan InternetDB")
     modules.add_argument("-H", "--http", action="store_true",
@@ -71,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     modules.add_argument("-a", "--all", action="store_true",
                          help="every light module (-r all -w -e -c -p -zt -zw -s -C -R -U -sd --resolve -i -H)")
     modules.add_argument("-A", "--aggressive", action="store_true",
-                         help="-a plus -P -N -B -J; brute force stays separate (add -b explicitly)")
+                         help="-a plus -P -N -B -J -S; brute force stays separate (add -b explicitly)")
 
     tuning = parser.add_argument_group("tuning")
     tuning.add_argument("--resolve", action="store_true", help="resolve passive subdomains and check their CNAMEs (implies -sd)")
@@ -82,6 +84,10 @@ def build_parser() -> argparse.ArgumentParser:
     tuning.add_argument("--walk-limit", type=int, default=2000, metavar="N", help="max names collected by -zw (default: 2000)")
     tuning.add_argument("--ptr-limit", type=int, default=1024, metavar="N", help="max IPs reverse-resolved by -N (default: 1024)")
     tuning.add_argument("--no-verify-takeover", action="store_true", help="in -c, do not fetch pages to confirm takeover fingerprints")
+    tuning.add_argument("--shot-limit", type=int, default=50, metavar="N", help="max screenshots taken by -S (default: 50)")
+    tuning.add_argument("--screenshots-dir", metavar="DIR", help="where -S stores images (default: ~/.local/share/dnspector/screenshots)")
+    tuning.add_argument("--screenshot-backend", choices=("auto", "playwright", "cli"), default="auto",
+                        help="force a screenshot backend (default: Playwright when installed)")
     tuning.add_argument("--no-internetdb", action="store_true", help="do not query Shodan InternetDB in -i")
     tuning.add_argument("-T", "--threads", type=int, default=20, help="worker threads (default: 20)")
     tuning.add_argument("--rate", type=float, default=0.0, help="max DNS queries/second for brute force (0 = unlimited)")
@@ -137,7 +143,7 @@ def collect_targets(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 def apply_defaults(args: argparse.Namespace) -> None:
     if args.aggressive:  # brute force is deliberately left out: it only runs with an explicit -b
         args.all = True
-        args.permutations = args.netblocks = args.buckets = args.js = True
+        args.permutations = args.netblocks = args.buckets = args.js = args.screenshots = True
     if args.all:
         args.records = args.records if args.records else ["all"]
         for flag in ("whois", "email", "checks", "propagation", "zone_transfer", "zone_walk", "srv", "cloud", "related",
@@ -145,11 +151,11 @@ def apply_defaults(args: argparse.Namespace) -> None:
             setattr(args, flag, True)
     if args.resolve:
         args.subdomain = True
-    if args.js:
+    if args.js or args.screenshots:
         args.http = True
     selected = any((args.records is not None, args.whois, args.email, args.checks, args.propagation, args.zone_transfer,
                     args.zone_walk, args.srv, args.cloud, args.subdomain, args.bruteforce, args.permutations,
-                    args.netblocks, args.ip_intel, args.http, args.buckets, args.js, args.related, args.urls))
+                    args.netblocks, args.ip_intel, args.http, args.buckets, args.js, args.related, args.urls, args.screenshots))
     if not selected:
         args.records = []
 
@@ -470,6 +476,15 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             add(js_analysis.findings(result["js"], set(host_ips) | known_names(domain, result)), "Web")
         for row in result["http"].get("hosts", []):
             row.pop("inline_js", None)
+        if args.screenshots:
+            alive = [r for r in result["http"].get("hosts", []) if "status" in r and r.get("chain")]
+            alive.sort(key=lambda r: (r["host"] != domain, r["host"] != f"www.{domain}", r["host"]))
+            targets = [{"host": r["host"], "url": r["chain"][0]["url"]} for r in alive[: args.shot_limit]]
+            with Step(term, "Screenshots") as step:
+                result["screenshots"] = screenshots.capture(targets, domain, args.screenshots_dir, timeout=min(args.http_timeout, 15.0),
+                                                            concurrency=min(args.threads, 6), backend=args.screenshot_backend)
+                taken = sum(1 for x in result["screenshots"]["shots"] if x.get("file"))
+                step.summary = result["screenshots"].get("error") or f"{taken}/{len(targets)} captured with {result['screenshots']['backend']}"
 
     if exists and args.buckets:
         extra = sorted(set((result.get("js") or {}).get("buckets", [])) | set(firebase_projects(resolver, domain, result)))

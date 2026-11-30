@@ -24,7 +24,7 @@ INTERESTING_PARAMS = {"redirect", "redirect_uri", "redirect_url", "url", "uri", 
 
 def fetch(domain: str, timeout: float = 40.0, limit: int = 30000) -> list[list[str]] | None:
     params = {"url": f"*.{domain}/*", "output": "json", "fl": "original,statuscode,mimetype", "collapse": "urlkey", "limit": str(limit)}
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; DNSpector/2.3; +https://github.com/noobosaurus-r3x/DNSpector)"}
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; DNSpector/2.4; +https://github.com/noobosaurus-r3x/DNSpector)"}
     for attempt in range(2):
         try:
             response = requests.get("https://web.archive.org/cdx/search/cdx", params=params, headers=headers, timeout=timeout)

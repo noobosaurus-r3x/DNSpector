@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dnspector"
-version = "2.3.0"
+version = "2.4.0"
 description = "DNS enumeration and analysis tool for security assessments"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ dependencies = ["dnspython>=2.4", "requests>=2.31", "rich>=13", "cryptography>=4
 
 [project.optional-dependencies]
 whois = ["python-whois>=0.8"]
+screenshots = ["playwright>=1.40", "Pillow>=9"]
 dev = ["pytest>=7"]
 
 [project.scripts]

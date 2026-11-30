@@ -54,6 +54,7 @@ def build(domain: str, result: dict[str, Any]) -> list[dict[str, Any]]:
         entry["cname"] = entry["cname"] or item.get("cname", "")
 
     networks = {r["ip"]: r for r in (result.get("ips") or {}).get("ips", [])}
+    shots = {x["host"]: x for x in (result.get("screenshots") or {}).get("shots", []) if x.get("file")}
     web = {r["host"]: r for r in (result.get("http") or {}).get("hosts", [])}
     cname_checks = (result.get("checks") or {}).get("cname_targets") or {}
     lame = {d["zone"] for d in (result.get("delegations") or {}).get("delegations", []) if not d["healthy"]}
@@ -86,6 +87,8 @@ def build(domain: str, result: dict[str, Any]) -> list[dict[str, Any]]:
                 item["flags"].add("non-prod")
             if http.get("interesting"):
                 item["flags"].add(http["interesting"]["label"].lower())
+        if host in shots:
+            item["screenshot"] = shots[host].get("thumb") or shots[host]["file"]
         takeover = (cname_checks.get(host) or {}).get("takeover") or {}
         if takeover.get("verdict") in ("likely", "fingerprint", "edge case"):
             item["flags"].add(f"takeover: {takeover['verdict']}")

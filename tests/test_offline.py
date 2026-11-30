@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from dnspector import (archive, assets, buckets, delegations, expired, js_analysis, related, bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
+from dnspector import (archive, assets, buckets, screenshots, delegations, expired, js_analysis, related, bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
                        permutations, propagation, records, subdomains, web_extras, wellknown, zone_transfer, zone_walk)
 from dnspector.resolver import QueryResult, normalize_domain, txt_strings
 from dnspector.zone_transfer import AxfrResult
@@ -211,6 +211,14 @@ class CliParsing(unittest.TestCase):
     def test_short_flags_match_published_version(self):
         args, _ = self.parse(["example.com", "-t", "3", "-q", "-T", "5"])
         self.assertEqual((args.timeout, args.quiet, args.threads), (3.0, True, 5))
+
+    def test_screenshots_imply_http_and_join_aggressive(self):
+        args, _ = self.parse(["example.com", "-S"])
+        self.assertTrue(args.http)
+        args, _ = self.parse(["example.com", "-A"])
+        self.assertTrue(args.screenshots)
+        args, _ = self.parse(["example.com", "-a"])
+        self.assertFalse(args.screenshots)
 
     def test_brute_force_never_comes_from_presets(self):
         for flags in (["-a"], ["-A"]):
@@ -663,6 +671,41 @@ class AssetsView(unittest.TestCase):
         self.assertIn("dangling CNAME", rows[0]["flags"])
         web = next(r for r in rows if r["host"] == "a.example.com")
         self.assertEqual((web["network"], web["http"]["title"], web["sources"]), ("Acme Cloud", "Admin", ["crt.sh"]))
+
+
+class Screenshots(unittest.TestCase):
+    def test_guard_blocks_private_and_loopback(self):
+        guard = screenshots.AddressGuard()
+        with mock.patch("socket.getaddrinfo", lambda host, port: [(None, None, None, None, ("10.1.2.3", 0))]):
+            self.assertTrue(guard.blocked("http://intranet.example.com/"))
+        for url, expected in (("http://127.0.0.1:8080/", True), ("http://[::1]/", True), ("http://192.168.1.1/", True),
+                              ("http://localhost:3000/", True), ("https://93.184.215.14/", False), ("data:text/plain,x", False)):
+            self.assertEqual(guard.blocked(url), expected, url)
+
+    def test_no_backend_is_reported_not_raised(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(screenshots, "playwright_available", lambda: False), \
+             mock.patch.object(screenshots, "chromium_binary", lambda: None):
+            data = screenshots.capture([{"host": "a.example.com", "url": "https://a.example.com/"}], "example.com", out_dir=tmp)
+        self.assertEqual(data["backend"], "none")
+        self.assertIn("neither Playwright nor", data["error"])
+
+    def test_safe_file_names(self):
+        self.assertEqual(screenshots.safe_name("A.Example.com"), "a.example.com")
+        self.assertNotIn("/", screenshots.safe_name("../../etc/passwd"))
+
+    def test_html_gallery_embeds_images_without_local_paths(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            image = f"{tmp}/a.example.com.jpg"
+            with open(image, "wb") as handle:
+                handle.write(b"\xff\xd8\xff\xe0fake-jpeg")
+            result = {"target": "example.com", "resolver": [], "started": "", "findings": [], "assets": [],
+                      "screenshots": {"backend": "playwright", "dir": tmp, "shots": [{"host": "a.example.com", "file": image, "status": 200}]}}
+            page = html_report.render([result])
+        self.assertIn("data:image/jpeg;base64,", page)
+        self.assertNotIn(tmp, page)  # the local folder never appears in the report
 
 
 class HtmlReport(unittest.TestCase):

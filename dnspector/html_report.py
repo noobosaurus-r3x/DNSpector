@@ -69,9 +69,16 @@ button.on{background:var(--accent);border-color:var(--accent);color:#fff}
 .empty{color:var(--muted);font-style:italic}
 .clip{display:inline-block;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
 .nowrap{white-space:nowrap}td .ips div{white-space:nowrap}
-table.assets td:nth-child(1){max-width:300px;white-space:normal}table.assets td:nth-child(1) .mono{overflow-wrap:anywhere}
+table.assets td:nth-child(1){min-width:230px;max-width:320px;white-space:normal}table.assets td:nth-child(1) .mono{overflow-wrap:break-word;word-break:break-word}
 table.assets td:nth-child(3){max-width:160px}table.assets td:nth-child(4) .clip{max-width:200px}
 table.assets td:nth-child(5){max-width:240px}table.assets td:nth-child(6){max-width:120px}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.gallery figure{margin:0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.gallery img,img.shot{display:block;width:100%;aspect-ratio:16/10;object-fit:cover;object-position:top;cursor:zoom-in;background:var(--code)}
+.gallery figcaption{padding:8px 10px;font-size:12px}.gallery figcaption b{display:block;font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+table.assets img.shot{width:140px;border-radius:6px;border:1px solid var(--line)}
+#lightbox{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:24px}
+#lightbox.on{display:flex}#lightbox img{max-width:100%;max-height:100%;border-radius:8px;box-shadow:0 10px 40px rgba(0,0,0,.5)}
 pre.list{background:var(--code);border-radius:8px;padding:10px 12px;white-space:pre-wrap;word-break:break-all;margin:6px 0;font-size:12px}
 @media (max-width:900px){.layout{grid-template-columns:1fr}aside{position:static;height:auto;border-right:none;border-bottom:1px solid var(--line)}
 main{padding:16px}.finding{grid-template-columns:62px 1fr}.finding .mod{display:none}}
@@ -88,6 +95,9 @@ document.querySelectorAll('input.filter').forEach(function(i){i.addEventListener
 document.querySelectorAll('button.sev').forEach(function(b){b.addEventListener('click',function(){b.classList.toggle('on');applyFilters(b.dataset.scope)});});
 var tb=document.querySelector('button.theme');if(tb){tb.addEventListener('click',function(){var r=document.documentElement;
 var cur=r.getAttribute('data-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');r.setAttribute('data-theme',cur==='dark'?'light':'dark');});}
+var lb=document.getElementById('lightbox');document.querySelectorAll('img.shot').forEach(function(i){i.addEventListener('click',function(){
+lb.querySelector('img').src=i.src;lb.classList.add('on');});});if(lb){lb.addEventListener('click',function(){lb.classList.remove('on')});}
+document.addEventListener('keydown',function(ev){if(ev.key==='Escape'&&lb){lb.classList.remove('on')}});
 document.querySelectorAll('button.expand').forEach(function(b){b.addEventListener('click',function(){var open=b.dataset.open!=='1';
 document.querySelectorAll('details.card').forEach(function(d){d.open=open});b.dataset.open=open?'1':'0';b.textContent=open?'Collapse all':'Expand all';});});
 """
@@ -106,6 +116,18 @@ def mono(value: Any) -> str:
 
 def chips(items: list[str], cls: str = "") -> str:
     return "".join(f'<span class="chip {cls}">{e(i)}</span>' for i in items)
+
+
+def data_uri(path: str | None, limit: int = 600_000) -> str | None:
+    """Embed a local image (screenshots are never linked by path: sharing the report must not leak local folders)."""
+    import base64
+    import os
+
+    if not path or not os.path.isfile(path) or os.path.getsize(path) > limit:
+        return None
+    kind = "png" if path.endswith(".png") else "jpeg"
+    with open(path, "rb") as handle:
+        return f"data:image/{kind};base64," + base64.b64encode(handle.read()).decode()
 
 
 def badge(severity: str) -> str:
@@ -159,6 +181,7 @@ def findings_block(findings: list[dict[str, Any]], scope: str) -> str:
 
 
 def assets_block(assets: list[dict[str, Any]], scope: str) -> str:
+    with_shots = any(a.get("screenshot") for a in assets)
     rows = []
     for a in assets:
         http = a.get("http") or {}
@@ -183,8 +206,13 @@ def assets_block(assets: list[dict[str, Any]], scope: str) -> str:
             address += f'<span class="muted mono clip" title="{e(a["cname"])}">→ {e(a["cname"])}</span>'
         
         flags = "".join(chips([f], "risk" if f.startswith(RISKY) else "warn") for f in a["flags"])
-        rows.append([mono(a["host"]) + f'<br><span class="muted">{e(", ".join(a["sources"]))}</span>', address, network, web, title, tls_cell, flags])
-    return table(["Host", "Address", "Network", "Web", "Title / technologies", "TLS", "Flags"], rows, scope, True, cls="assets")
+        row = [mono(a["host"]) + f'<br><span class="muted">{e(", ".join(a["sources"]))}</span>', address, network, web, title, tls_cell, flags]
+        if with_shots:
+            uri = data_uri(a.get("screenshot"))
+            row.append(f'<img class="shot" src="{uri}" alt="screenshot of {e(a["host"])}" loading="lazy">' if uri else "")
+        rows.append(row)
+    headers = ["Host", "Address", "Network", "Web", "Title / technologies", "TLS", "Flags"] + (["Preview"] if with_shots else [])
+    return table(headers, rows, scope, True, cls="assets")
 
 
 # ---- detail sections ---------------------------------------------------------------------
@@ -421,6 +449,30 @@ def _js(data: dict[str, Any], scope: str) -> tuple[str, str]:
     return f'{data.get("analysed", 0)} files · {len(data.get("endpoints", []))} endpoints · {len(data.get("secrets", []))} secrets', out or '<p class="empty">Nothing found.</p>'
 
 
+def _screenshots(data: dict[str, Any]) -> tuple[str, str]:
+    shots = data.get("shots", [])
+    taken = [x for x in shots if x.get("file")]
+    if data.get("error"):
+        return "unavailable", f'<p class="bad">{e(data["error"])}</p>'
+    figures = []
+    for x in taken:
+        uri = data_uri(x.get("thumb") or x["file"])
+        if not uri:
+            continue
+        status = f' · {e(x["status"])}' if x.get("status") else ""
+        figures.append(f'<figure><img class="shot" src="{uri}" alt="screenshot of {e(x["host"])}" loading="lazy">'
+                       f'<figcaption><b>{e(x["host"])}</b><span class="muted">{e(x.get("title", ""))}{status}'
+                       f'{" · partial" if x.get("partial") else ""}</span></figcaption></figure>')
+    notes = ""
+    if data.get("backend") == "chromium-cli":
+        notes += '<p class="warn">Captured with command-line Chromium: requests to private addresses were not filtered.</p>'
+    failed = [x for x in shots if not x.get("file")]
+    if failed:
+        notes += "<h3>Not captured</h3>" + "".join(f'<div class="muted">{e(x["host"])}: {e(x.get("error", "failed"))}</div>' for x in failed)
+    body = (f'<div class="gallery">{"".join(figures)}</div>' if figures else '<p class="empty">No screenshot.</p>') + notes
+    return f'{len(taken)}/{len(shots)} captured · {data.get("backend", "")}', body
+
+
 def _buckets(data: dict[str, Any]) -> tuple[str, str]:
     rows = [[e(b["provider"]), mono(b["name"]), f'<span class="{"bad" if b["state"] == "PUBLIC LIST" else "muted"}">{e(b["state"])}</span>',
              e(b.get("source", "")), mono(b["url"])] for b in sorted(data.get("found", []), key=lambda b: (b.get("source") != "referenced by the target", b["state"] != "PUBLIC LIST", b["name"]))]
@@ -500,7 +552,8 @@ SECTIONS: list[tuple[str, str, str, Any, bool]] = [  # group, key, title, render
     ("Discovery", "related", "Related domains", _related, False),
     ("Infrastructure", "ips", "Networks & IPs", _ips, True), ("Infrastructure", "netblocks", "Organisation netblocks", _netblocks, True),
     ("Infrastructure", "cloud", "Cloud tenants & SaaS", _cloud, False), ("Infrastructure", "buckets", "Cloud buckets", _buckets, False),
-    ("Web", "http", "Web details", _http, True), ("Web", "js", "JavaScript", _js, True),
+    ("Web", "screenshots", "Screenshots", _screenshots, False), ("Web", "http", "Web details", _http, True),
+    ("Web", "js", "JavaScript", _js, True),
     ("Registration", "whois", "Registration", _whois, False),
 ]
 
@@ -536,7 +589,7 @@ def _target(result: dict[str, Any], index: int) -> tuple[str, str]:
             nav.append(f'<div class="group">{e(grp)}</div>')
             group = grp
         nav.append(f'<a class="nav" href="#{p}{key}">{e(title)}</a>')
-        parts.append(card(f"{p}{key}", title, note, body, open_=False))
+        parts.append(card(f"{p}{key}", title, note, body, open_=(key == "screenshots")))
     return "".join(nav), "".join(parts)
 
 
@@ -548,4 +601,5 @@ def render(results: list[dict[str, Any]]) -> str:
              f'<button class="expand" type="button" data-open="0">Expand all</button><button class="theme" type="button">Toggle theme</button></aside>')
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>DNSpector · {e(title)}</title><style>{CSS}</style></head><body><div class="layout">{aside}'
-            f'<main>{"<hr>".join(bodies)}</main></div><script>{JS}</script></body></html>')
+            f'<main>{"<hr>".join(bodies)}</main></div><div id="lightbox" role="dialog" aria-label="Screenshot"><img alt=""></div>'
+            f'<script>{JS}</script></body></html>')

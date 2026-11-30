@@ -135,7 +135,7 @@ class Terminal:
                               ("delegations", self.delegations), ("expired", self.expired), ("subdomains", self.subdomains),
                               ("bruteforce", self.bruteforce), ("permutations", self.permutations), ("ips", self.ipintel),
                               ("netblocks", self.netblocks), ("http", self.http), ("js", self.js), ("buckets", self.buckets),
-                              ("related", self.related), ("archive", self.archive), ("checks", self.checks),
+                              ("screenshots", self.screenshots), ("related", self.related), ("archive", self.archive), ("checks", self.checks),
                               ("whois", self.whois)):
             if key in result:
                 renderer(result[key])
@@ -577,3 +577,22 @@ class Terminal:
                     text = ", ".join(_short(i, 300 if self.verbose else 60) for i in shown)
                     more = f" (+{len(items) - len(shown)})" if len(items) > len(shown) else ""
                     self.line(f"[{style}]{sign}{len(items):<3}[/] {escape(key):<18} [dim]{escape(text)}{more}[/]")
+
+    def screenshots(self, data: dict[str, Any]) -> None:
+        shots = data.get("shots", [])
+        taken = [x for x in shots if x.get("file")]
+        self.section("Screenshots", f"{len(taken)}/{len(shots)} captured · {data.get('backend', 'none')}")
+        if data.get("error"):
+            self.line(f"[red]{escape(data['error'])}[/] [dim](pip install playwright && playwright install chromium, or install Chromium)[/]")
+            return
+        self.line(f"[dim]saved in[/] {escape(data['dir'])}")
+        if data.get("backend") == "chromium-cli":
+            self.line("[yellow]command-line Chromium: sub-requests to private addresses are not blocked; install Playwright to filter them[/]")
+        if data.get("playwright_error"):
+            self.line(f"[dim]Playwright failed ({escape(data['playwright_error'])}), fell back to Chromium[/]")
+        failed = [x for x in shots if not x.get("file")]
+        for x in failed[: self.limit(5)]:
+            self.line(f"[dim]{escape(x['host'])}: {escape(x.get('error', 'failed'))}[/]")
+        blocked = sum(x.get("blocked_requests", 0) for x in shots)
+        if blocked:
+            self.line(f"[yellow]{blocked} request(s) to private or loopback addresses were blocked during captures[/]")
