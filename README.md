@@ -1,97 +1,150 @@
-# DNSpector: DNS Enumeration and Analysis Tool
+# DNSpector
 
-Work In Progress, but the tool is working.
+DNS enumeration and analysis tool for security assessments and bug bounty recon.
 
-## Description
+DNSpector queries DNS directly through `dnspython` (no `dig` subprocess), checks the security posture of a domain, and ends every scan with a severity-sorted summary of findings. Text output is meant for reading; `--json` output is meant for piping into other tools.
 
-DNSpector is a DNS enumeration and analysis tool tailored for cybersecurity practitioners. It streamlines and automates the usage of established tools such as `dig` and `whois`, adding enhanced readability and a user-friendly interface. This tool doesn't reinvent the wheel but rather smartly combines existing utilities with additional automation for a more efficient workflow.
-
-**This tool is a testament to the power of simplicity. It does not reinvent the wheel but instead, harnesses the capabilities of existing tools, presenting their output in a more user-friendly manner. It's tailored for those who appreciate efficiency and clarity in their cybersecurity investigations.**
 ## Features
 
-- Integrated DNS Tools: Leverages dig for DNS record queries and whois for domain information.
-  
-- Automated Analysis: Simplifies and automates the analysis of complex DNS data.
-  
-- Color-Coded Output: Outputs are enhanced with ANSI color codes for easy reading and analysis.
-  
-- Subdomain Enumeration & Zone Transfer Checks: Includes features for passive subdomain enumeration and testing for zone transfer vulnerabilities.
+| Module | Flag | What it does |
+|---|---|---|
+| Records | `-r [TYPES]` | Queries 28 record types in parallel (A, AAAA, CNAME, MX, NS, SOA, TXT, CAA, HTTPS, SVCB, SSHFP, TLSA, DNSKEY, DS, ...). Default set when no type is given, `all` for everything. |
+| Infrastructure intel | automatic with `-r` or `-e` | Identifies third-party services from TXT verification tokens, SPF includes, MX and NS (Microsoft 365, Google Workspace, Cloudflare, HubSpot, Firebase, Notion, SentinelOne, ~60 more). Collects exposed email addresses (SOA, DMARC reports, RDAP, TXT). Analyses CAA. |
+| Registration | `-w` | RDAP first (structured, registrar abuse contact), python-whois as fallback. Flags expired or soon-to-expire domains. |
+| Email security | `-e` | SPF (mechanism analysis, recursive 10-lookup count, `+all`/`?all`/`~all`, multiple records), DMARC (policy, `pct`, `sp`), DKIM selector discovery with key size, MTA-STS, TLS-RPT, BIMI, null MX. |
+| Propagation | `-p` | Compares A/AAAA/MX/NS answers from 15 public resolvers worldwide, with latency and consistency. Spots geo-DNS, stale caches and filtering. |
+| Zone transfer | `-zt` | AXFR against every authoritative nameserver (IPv4 and IPv6). Leaked names feed the subdomain list and CNAME checks. |
+| Passive subdomains | `-sd` | crt.sh, CertSpotter, HackerTarget, AlienVault OTX, urlscan.io, Wayback Machine, RapidDNS, queried concurrently, with the source of every name. |
+| Resolution | `--resolve` | Resolves passive results (A/AAAA/CNAME), filters wildcard answers and flags dangling CNAMEs. |
+| Brute force | `-b` | Active subdomain brute force with wildcard detection and filtering, built-in wordlist or `-W`, optional `--rate` limit. |
+| IP intel | `-i` | ASN, organisation and country for every IP (Team Cymru), CDN vs cloud vs other classification, possible origin IPs behind a CDN, open ports and CVEs from Shodan InternetDB (passive, no key). |
+| Web probing | `-H` | For every live host: redirect chain, status, title, technologies and WAF/CDN, security header grade (A-F), CSP weaknesses, cookie flags, CORS header, TLS issuer/expiry/validity, new names from certificate SANs. Flags non-production hosts reachable without auth, directory listings, admin panels. |
+| Posture checks | `-c` | Wildcard DNS, DNSSEC chain (DS vs DNSKEY), nameserver health (lame delegation, authoritative flag, SOA serial drift, parent/child NS mismatch), open recursion on authoritative servers, reverse DNS, CNAME takeover hints for ~80 third-party services. |
+
+Every scan ends with a severity-sorted summary. Output is available as a terminal view, plain text, JSON and a self-contained HTML report.
 
 ## Installation
 
-1- Clone the repo
 ```bash
-https://github.com/noobosaurus-r3x/DNSpector
+git clone https://github.com/noobosaurus-r3x/DNSpector
+cd DNSpector
+pip install .            # installs the `dnspector` command
+pip install '.[whois]'   # optional WHOIS fallback
 ```
 
-2- Install dependencies 
+Running from the checkout without installing also works:
+
 ```bash
 pip install -r requirements.txt
+python3 DNSpector.py example.com
 ```
+
+Python 3.10 or newer is required.
 
 ## Usage
 
-Basic Syntax :
-
 ```bash
-python3 DNSpector.py [target] [options]
+dnspector example.com                    # records + infrastructure/services intel
+dnspector example.com -r all             # every record type
+dnspector example.com -r A MX TXT        # specific types
+dnspector example.com -e -c              # email security + DNS posture
+dnspector example.com -sd -i -H          # subdomains, IP/ASN intel, web probing
+dnspector example.com -a --html report.html
+dnspector example.com -b -W words.txt --rate 50
+dnspector example.com -n 1.1.1.1         # use a specific resolver
+dnspector example.com -n ns1.example.com -zt
 ```
 
-Help :
+Several targets at once:
 
 ```bash
-python3 DNSpector.py -h
+dnspector example.com example.org -e
+dnspector -iL scope.txt -a --json -o results.json
+cat scope.txt | dnspector -c --json
 ```
 
-Querying DNS records (A and MX) :
+### Main options
+
+| Option | Description |
+|---|---|
+| `-n NS` | Resolver or nameserver to query (IP or hostname). |
+| `-iL FILE` | Read targets from a file. `*.` prefixes and comments are handled. |
+| `-a` | Run every module except brute force. |
+| `--html FILE` | Write a self-contained HTML report (no external assets, light and dark theme, filterable tables). |
+| `--http-limit N` | Max hosts probed by `-H` (default 100). |
+| `--no-internetdb` | Do not send IPs to Shodan InternetDB in `-i`. |
+| `--dkim-selectors a,b` | Extra DKIM selectors to try before the built-in list. |
+| `-T N` | Worker threads (default 20). |
+| `--rate N` | Max queries per second for brute force. |
+| `-t S` / `--http-timeout S` | DNS and HTTP timeouts in seconds. |
+| `--json` | JSON on stdout, nothing else. |
+| `-o FILE` | Also write results to a file: `.json`, `.html`, or plain text for anything else. |
+| `-v` | Full zone dumps, unresolved and dead hosts, every nameserver IP for AXFR. |
+| `-q` | No banner and no progress spinner. |
+| `--no-color` | Disable colors. Non-TTY output is detected automatically. |
+
+Run `dnspector -h` for the full list.
+
+## Example output
+
+```
+Zone transfer (AXFR)  2 nameserver address(es) tested ─────────────────────────────
+Nameserver          IP             Result
+───────────────────────────────────────────────────────
+nsztm1.digi.ninja   81.4.108.41    ALLOWED · 52 records
+nsztm2.digi.ninja   5.196.105.10   ALLOWED · 52 records
+
+Summary  zonetransfer.me ──────────────────────────────────────────────────────────
+    15            2            35           16            16             4            9
+DNS records    services    subdomains    resolving    unique IPs    web services  findings
+HIGH 2  MEDIUM 2  LOW 5  INFO 3
+╭──────────┬───────────────────────────────────────────────────────────┬──────────────────────╮
+│ Severity │ Finding                                                   │ Detail               │
+├──────────┼───────────────────────────────────────────────────────────┼──────────────────────┤
+│ HIGH     │ Zone transfer allowed on nsztm1.digi.ninja (81.4.108.41)  │ 52 records disclosed │
+│ MEDIUM   │ No DMARC record                                           │ SPF/DKIM failures... │
+│ LOW      │ Incomplete TLS certificate chain on zonetransfer.me       │ intermediate cert... │
+╰──────────┴───────────────────────────────────────────────────────────┴──────────────────────╯
+```
+
+## Notes
+
+- Severities describe the technical posture. Many bug bounty programs list missing SPF/DMARC and DNSSEC as out of scope, so check the program policy before reporting.
+- CNAME takeover hints are leads, not confirmations. Verify the service fingerprint and whether the resource can actually be claimed.
+- Passive sources rate-limit aggressively (AlienVault and Wayback in particular). Failures are reported per source and do not stop the scan.
+- Brute force, zone transfers and `-H` send traffic to the target's infrastructure. Stay within scope.
+- `-H` never probes hosts that resolve to loopback or private addresses, so a hostile zone cannot point the scanner at your own network.
+- `-i` sends the discovered IPs to Team Cymru and Shodan InternetDB. Use `--no-internetdb` to skip Shodan.
+- Some public resolvers geo-block certain countries and answer REFUSED. Propagation reports this instead of treating it as a DNS problem.
+
+## Development
 
 ```bash
-python3 DNSpector.py example.com -r A MX
+pip install '.[dev]'
+python3 -m pytest
 ```
 
-Querying all DNS records :
+The test suite is offline and mocks every DNS answer.
 
-```bash
-python3 DNSpector.py example.com -r all
+## Project layout
+
 ```
-
-Querying everything :
-
-```bash
-python3 DNSpectre.py example.com -n [IP/Nameserver] -w -r all -zt -sd 
+dnspector/
+  cli.py             argument parsing and orchestration
+  resolver.py        dnspython wrapper returning structured results
+  records.py         record enumeration
+  intel.py           third-party services, exposed emails, CAA, DKIM key size
+  whois_lookup.py    RDAP and WHOIS
+  email_security.py  SPF / DMARC / DKIM / MTA-STS / BIMI
+  propagation.py     public resolver comparison
+  zone_transfer.py   AXFR
+  subdomains.py      passive sources and resolution
+  bruteforce.py      active brute force
+  ipintel.py         ASN, CDN classification, Shodan InternetDB
+  http_probe.py      web probing, headers, CSP, cookies, TLS
+  checks.py          posture checks and takeover fingerprints
+  term.py            terminal renderer (rich)
+  html_report.py     self-contained HTML report
+  output.py          JSON serialisation
+DNSpector.py         backward-compatible entry point
 ```
-
-**Options :**
-
-`-n, --nameserver` : Specify a nameserver/IP.
-
-`-r, --records` : Select DNS record types to query.
-
-List of records' types : "A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT", "CAA", "DNSKEY", "DS", "NAPTR", "RRSIG", "SPF", "TLSA", "URI"
-
-`-w, --whois` : Perform a WHOIS lookup.
-
-`-sd, --subdomain` : Enable passive subdomain enumeration. That might take a while, don't worry.
-
-`-zt, --zone-transfer` : Check for Zone Transfer vulnerabilities.
-
-## Requirements
-
-Python 3.x
-
-Dependencies as listed in requirements.txt
-
-## Limitations
-
-Relies on third-party services and tools, which may have limitations or access restrictions.
-
-Effectiveness is dependent on the target domain's configuration and the availability of data from external sources.
-
-My skills in dev.
-
-## Acknowledgements :
-
-Special thanks to all the open-source tools and their contributors that made DNSpector possible. 
-
-This project stands on the shoulders of these giants in the spirit of collaboration and open knowledge.
-

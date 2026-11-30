@@ -1,7 +1,5 @@
-certifi==2023.11.17
-charset-normalizer==3.3.2
-dnspython==2.4.2
-idna==3.6
-python-whois==0.8.0
-requests==2.31.0
-urllib3==1.26.18
+dnspython>=2.4
+requests>=2.31
+rich>=13
+cryptography>=41   # TLS certificate details (-H) and exact DKIM key sizes
+python-whois>=0.8  # optional: WHOIS fallback when RDAP is unavailable

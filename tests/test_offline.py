@@ -1,0 +1,362 @@
+"""Offline unit tests (no network). Run with: python3 -m pytest -q  or  python3 -m unittest"""
+
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+from dnspector import checks, cli, email_security, html_report, http_probe, intel, ipintel, propagation, records, subdomains, zone_transfer
+from dnspector.resolver import QueryResult, normalize_domain, txt_strings
+from dnspector.zone_transfer import AxfrResult
+
+
+# Throwaway key generated for the tests (not taken from any real domain).
+KEY_1024 = ("MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCzJa1WjuhYJfZJ6ivFxv/JEt3E6B4D4G7pdwSU+bJU2RbKZggigK0rX79waue/stfTR6nz"
+            "IUNZp7faitF0XNAiQAiPm6AccOFzb1heFx3ZDOqBT6G3hQ8JrKpzNve2Uu/dzb0ut4GAWkgpFakLU5NRU8fMyP9VAmcSkIpSP3A58QIDAQAB")
+
+
+def fake_query_factory(table: dict[tuple[str, str], list[str]]):
+    """Build a replacement for resolver.query() backed by a dict."""
+
+    def fake_query(_resolver, name, rtype):
+        key = (name.lower(), rtype.upper())
+        if key in table:
+            recs = table[key]
+            return QueryResult(name, rtype, "OK" if recs else "NOERROR", records=recs, ttl=300 if recs else None)
+        return QueryResult(name, rtype, "NXDOMAIN")
+
+    return fake_query
+
+
+class ResolverHelpers(unittest.TestCase):
+    def test_normalize_domain(self):
+        self.assertEqual(normalize_domain(" HTTPS://Example.COM/path "), "example.com")
+        self.assertEqual(normalize_domain("example.com."), "example.com")
+        with self.assertRaises(ValueError):
+            normalize_domain("")
+
+    def test_txt_strings_joins_chunks_and_unescapes(self):
+        self.assertEqual(txt_strings(['"v=spf1 " "-all"']), ["v=spf1 -all"])
+        self.assertEqual(txt_strings(['"a\\"b"']), ['a"b'])
+
+
+class RecordTypes(unittest.TestCase):
+    def test_default_when_empty(self):
+        types, invalid = records.normalize_record_types([])
+        self.assertEqual(types, records.DEFAULT_RECORD_TYPES)
+        self.assertEqual(invalid, [])
+
+    def test_all_excludes_dnssec_internals(self):
+        types, _ = records.normalize_record_types(["all"])
+        self.assertNotIn("RRSIG", types)
+        self.assertIn("HTTPS", types)
+
+    def test_case_dedup_and_invalid(self):
+        types, invalid = records.normalize_record_types(["a", "MX", "A", "bogus"])
+        self.assertEqual(types, ["A", "MX"])
+        self.assertEqual(invalid, ["BOGUS"])
+
+
+class HostnameExtraction(unittest.TestCase):
+    def test_extract_hostnames(self):
+        text = "https://Www.Example.com/x *.dev.example.com notexample.com a.example.community foo.example.com."
+        self.assertEqual(subdomains.extract_hostnames(text, "example.com"),
+                         {"www.example.com", "dev.example.com", "foo.example.com"})
+
+    def test_apex_is_not_a_subdomain(self):
+        self.assertEqual(subdomains.extract_hostnames("example.com", "example.com"), set())
+
+
+class SubdomainResolution(unittest.TestCase):
+    def test_wildcard_and_dangling_tagging(self):
+        table = {
+            ("real.example.com", "A"): ["5.5.5.5"],
+            ("wild.example.com", "A"): ["9.9.9.9"],
+            ("old.example.com", "A"): [],
+            ("old.example.com", "AAAA"): [],
+            ("old.example.com", "CNAME"): ["gone.herokuapp.com."],
+        }
+        hosts = {"real.example.com", "wild.example.com", "old.example.com", "missing.example.com"}
+        with mock.patch.object(subdomains, "query", fake_query_factory(table)):
+            resolved = subdomains.resolve_all(None, hosts, threads=2, wildcard_ips={"9.9.9.9"})
+        self.assertEqual(resolved["real.example.com"], {"a": ["5.5.5.5"]})
+        self.assertTrue(resolved["wild.example.com"]["wildcard"])
+        self.assertTrue(resolved["old.example.com"]["dangling"])
+        self.assertNotIn("missing.example.com", resolved)
+
+
+class EmailSecurity(unittest.TestCase):
+    def analyze(self, table):
+        with mock.patch.object(email_security, "query", fake_query_factory(table)):
+            return email_security.analyze(None, "example.com", selectors=["s1"])
+
+    def titles(self, report):
+        return {f.title for f in report.findings}
+
+    def test_missing_spf_and_dmarc(self):
+        report = self.analyze({("example.com", "MX"): ["10 mx.example.com."], ("example.com", "TXT"): []})
+        self.assertIn("No SPF record", self.titles(report))
+        self.assertIn("No DMARC record", self.titles(report))
+
+    def test_plus_all_and_pnone(self):
+        report = self.analyze({
+            ("example.com", "TXT"): ['"v=spf1 +all"'],
+            ("_dmarc.example.com", "TXT"): ['"v=DMARC1; p=none"'],
+        })
+        self.assertIn("SPF uses +all", self.titles(report))
+        self.assertIn("DMARC policy is p=none", self.titles(report))
+        self.assertEqual(report.findings[0].severity, "HIGH")
+
+    def test_multiple_spf_records(self):
+        report = self.analyze({("example.com", "TXT"): ['"v=spf1 -all"', '"v=spf1 ~all"']})
+        self.assertIn("Multiple SPF records", self.titles(report))
+
+    def test_spf_lookup_counting_follows_includes(self):
+        table = {
+            ("example.com", "TXT"): ['"v=spf1 include:a.test include:b.test mx -all"'],
+            ("a.test", "TXT"): ['"v=spf1 include:c.test a -all"'],
+            ("b.test", "TXT"): ['"v=spf1 ip4:1.2.3.4 -all"'],
+            ("c.test", "TXT"): ['"v=spf1 exists:%{i}.x.test -all"'],
+        }
+        with mock.patch.object(email_security, "query", fake_query_factory(table)):
+            count = email_security.count_spf_lookups(None, "v=spf1 include:a.test include:b.test mx -all")
+        # include:a, include:b, mx, (in a) include:c, a, (in c) exists = 6
+        self.assertEqual(count, 6)
+
+    def test_dkim_selector_found_and_revoked(self):
+        table = {
+            ("s1._domainkey.example.com", "TXT"): [f'"v=DKIM1; k=rsa; p={KEY_1024}"'],
+            ("s2._domainkey.example.com", "TXT"): ['"v=DKIM1; p="'],
+        }
+        with mock.patch.object(email_security, "query", fake_query_factory(table)), \
+             mock.patch.object(email_security, "random_label", lambda: "zzrandom"):
+            report = email_security.EmailReport(domain="example.com")
+            email_security.analyze_dkim(None, report, ["s1", "s2", "s3"])
+        self.assertEqual(report.dkim_selectors["s1"], "1024-bit rsa key")
+        self.assertTrue(any("Weak DKIM key" in f.title for f in report.findings))
+        self.assertEqual(report.dkim_selectors["s2"], "revoked (empty p=)")
+        self.assertNotIn("s3", report.dkim_selectors)
+
+    def test_dkim_wildcard_reported_once(self):
+        table = {(f"{sel}._domainkey.example.com", "TXT"): ['"v=DKIM1; p="'] for sel in ("zzrandom", "s1", "s2")}
+        with mock.patch.object(email_security, "query", fake_query_factory(table)), \
+             mock.patch.object(email_security, "random_label", lambda: "zzrandom"):
+            report = email_security.EmailReport(domain="example.com")
+            email_security.analyze_dkim(None, report, ["s1", "s2"])
+        self.assertEqual(report.dkim_selectors, {"*": "wildcard, revoked (empty p=)"})
+
+    def test_parse_tags(self):
+        self.assertEqual(email_security.parse_tags("v=DMARC1; p=reject;sp=none ; rua=mailto:a@b"),
+                         {"v": "DMARC1", "p": "reject", "sp": "none", "rua": "mailto:a@b"})
+
+
+class ZoneTransferParsing(unittest.TestCase):
+    def setUp(self):
+        self.results = [AxfrResult("ns1", "1.1.1.1", True, records=[
+            "example.com. 300 IN A 1.2.3.4",
+            "www.example.com. 300 IN CNAME example.com.",
+            "old.example.com. 300 IN CNAME gone.herokuapp.com.",
+            "*.wild.example.com. 300 IN A 1.2.3.4",
+        ])]
+
+    def test_leaked_hosts_extracts_cnames(self):
+        self.assertEqual(zone_transfer.leaked_hosts(self.results, "example.com"),
+                         {"www.example.com": "example.com", "old.example.com": "gone.herokuapp.com"})
+
+    def test_leaked_names_skips_apex_and_wildcards(self):
+        self.assertEqual(zone_transfer.leaked_names(self.results, "example.com"),
+                         {"www.example.com", "old.example.com"})
+
+
+class TakeoverClassification(unittest.TestCase):
+    def test_dangling_known_service(self):
+        with mock.patch.object(checks, "query", fake_query_factory({})):
+            info = checks.classify_cname_target(None, "old.example.com", "gone.herokuapp.com.")
+        self.assertTrue(info["dangling"])
+        self.assertIn("Heroku", info["service_hint"])
+
+    def test_alive_unknown_target(self):
+        table = {("cdn.other.net", "A"): ["5.6.7.8"]}
+        with mock.patch.object(checks, "query", fake_query_factory(table)):
+            info = checks.classify_cname_target(None, "x.example.com", "cdn.other.net")
+        self.assertNotIn("dangling", info)
+        self.assertNotIn("service_hint", info)
+
+
+class CliParsing(unittest.TestCase):
+    def parse(self, argv):
+        parser = cli.build_parser()
+        args = parser.parse_args(argv)
+        targets = cli.collect_targets(args, parser)
+        cli.apply_defaults(args)
+        return args, targets
+
+    def test_default_runs_records(self):
+        args, targets = self.parse(["Example.com"])
+        self.assertEqual(targets, ["example.com"])
+        self.assertEqual(args.records, [])
+
+    def test_domain_swallowed_by_records_is_recovered(self):
+        args, targets = self.parse(["-r", "A", "MX", "example.com"])
+        self.assertEqual(targets, ["example.com"])
+        self.assertEqual(args.records, ["A", "MX"])
+
+    def test_all_flag(self):
+        args, _ = self.parse(["example.com", "-a"])
+        self.assertEqual(args.records, ["all"])
+        self.assertTrue(all((args.whois, args.email, args.checks, args.zone_transfer, args.subdomain, args.resolve)))
+        self.assertFalse(args.bruteforce)
+
+    def test_short_flags_match_published_version(self):
+        args, _ = self.parse(["example.com", "-t", "3", "-q", "-T", "5"])
+        self.assertEqual((args.timeout, args.quiet, args.threads), (3.0, True, 5))
+
+    def test_resolve_implies_subdomain(self):
+        args, _ = self.parse(["example.com", "--resolve"])
+        self.assertTrue(args.subdomain)
+        self.assertIsNone(args.records)
+
+    def test_wildcard_prefix_and_dedup(self):
+        _, targets = self.parse(["*.example.com", "example.com"])
+        self.assertEqual(targets, ["example.com"])
+
+
+
+class Intel(unittest.TestCase):
+    TXT = ['"MS=ms00000000"', '"firebase=acme-test-0000"', '"notion-domain-verification=TESTTOKEN"', '"1|www.example.com"',
+           '"v=spf1 include:000000000.spf08.hubspotemail.net include:_spf.google.com ~all"', '"contact: sec@example.com"']
+
+    def build(self):
+        result = {"records": {
+            "TXT": {"records": self.TXT}, "MX": {"records": ["1 aspmx.l.google.com."]},
+            "NS": {"records": ["delilah.ns.cloudflare.com."]}, "CAA": {"records": []},
+            "SOA": {"records": ["delilah.ns.cloudflare.com. dns.cloudflare.com. 1 2 3 4 5"]}},
+            "email": {"dmarc_tags": {"rua": "mailto:dmarc@example.com,mailto:x@vendor.io"}}}
+        return intel.build(None, "example.com", result)
+
+    def test_services_merged_with_evidence(self):
+        services = {s["service"]: s for s in self.build()["services"]}
+        self.assertIn("Microsoft 365", services)
+        self.assertIn("Notion", services)
+        self.assertEqual(services["Cloudflare"]["category"], "dns")
+        self.assertEqual(len(services["Google Workspace"]["evidence"]), 2)  # MX + SPF include
+        self.assertIn("acme-test-0000.firebaseio.com", services["Firebase"]["hint"])
+
+    def test_emails_and_caa(self):
+        data = self.build()
+        emails = {m["email"]: m for m in data["emails"]}
+        self.assertEqual(set(emails), {"dns@cloudflare.com", "dmarc@example.com", "x@vendor.io", "sec@example.com"})
+        self.assertTrue(emails["dmarc@example.com"]["on_domain"])
+        self.assertEqual(data["unclassified_txt"], ["1|www.example.com", "contact: sec@example.com"])
+        self.assertIn("No CAA record", [f["title"] for f in intel.findings(data, "example.com")])
+
+    def test_rsa_key_bits(self):
+        self.assertEqual(intel.rsa_key_bits(KEY_1024), 1024)
+        self.assertIsNone(intel.rsa_key_bits("not base64 at all!"))
+
+
+class HttpAnalysis(unittest.TestCase):
+    def test_csp_unsafe_inline_and_missing_directives(self):
+        issues = {i["issue"] for i in http_probe.analyze_csp("default-src https: 'unsafe-inline'; connect-src 'self' http://127.0.0.1:*")}
+        self.assertIn("default-src allows 'unsafe-inline'", issues)
+        self.assertIn("base-uri missing (<base> injection)", issues)
+        self.assertIn("connect-src allows unencrypted http: sources", issues)
+
+    def test_csp_nonce_neutralises_unsafe_inline(self):
+        issues = http_probe.analyze_csp("script-src 'nonce-abc' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        self.assertEqual(issues, [])
+
+    def test_cookie_flags(self):
+        cookie = http_probe.parse_cookie("sid=1; Path=/; HttpOnly", https=True)
+        self.assertEqual(cookie["issues"], ["no Secure", "no SameSite"])
+        self.assertEqual(http_probe.parse_cookie("a=1; Secure; HttpOnly; SameSite=Lax", True)["issues"], [])
+
+    def test_grade_counts_frame_ancestors_as_xfo(self):
+        headers = {"strict-transport-security": "max-age=1", "content-security-policy": "frame-ancestors 'none'",
+                   "x-content-type-options": "nosniff", "referrer-policy": "no-referrer"}
+        grade, present = http_probe.grade(headers, https=True)
+        self.assertEqual((grade, present["XFO"], present["Permissions"]), ("B", True, False))
+        self.assertEqual(http_probe.grade(headers, https=False)[0], "C")  # HSTS ignored over HTTP
+
+    def test_findings_aggregate_nonprod_hosts(self):
+        data = {"hosts": [{"host": "app.staging.example.com", "status": 200, "https": True, "non_production": True, "auth_wall": False},
+                          {"host": "grafana.dev.example.com", "status": 302, "https": True, "non_production": True, "auth_wall": True}]}
+        titles = [f["title"] for f in http_probe.findings(data)]
+        self.assertIn("1 non-production host(s) publicly reachable without an auth wall", titles)
+
+
+class IpIntel(unittest.TestCase):
+    def test_classification(self):
+        self.assertEqual(ipintel.classify(13335, "CLOUDFLARENET", []), ("cdn", "Cloudflare"))
+        self.assertEqual(ipintel.classify(16509, "AMAZON-02", ["d1.cloudfront.net"]), ("cdn", "Cloudfront"))
+        self.assertEqual(ipintel.classify(16509, "AMAZON-02", []), ("cloud", "AWS"))
+        self.assertEqual(ipintel.classify(64500, "ACME-NET - Acme Hosting, FR", [])[0], "other")
+
+    def test_origin_candidates_only_when_main_site_is_behind_cdn(self):
+        rows = {"104.16.0.1": {"example.com"}, "51.15.0.1": {"admin.example.com"}, "51.15.0.2": {"mail.example.com"}}
+        bulk = {"104.16.0.1": {"asn": 13335, "org": "CLOUDFLARENET"}, "51.15.0.1": {"asn": 12876, "org": "SCALEWAY"},
+                "51.15.0.2": {"asn": 12876, "org": "SCALEWAY"}}
+        with mock.patch.object(ipintel, "cymru_bulk", lambda ips: bulk), mock.patch.object(ipintel, "ptr", lambda r, ip: ""):
+            data = ipintel.enrich(rows, use_internetdb=False, primary_hosts={"example.com"})
+            self.assertEqual(data["origin_candidates"], ["51.15.0.1"])  # mail host excluded
+            data = ipintel.enrich({"51.15.0.1": {"example.com"}, "104.16.0.1": {"cdn.example.com"}, "51.15.0.3": {"x.example.com"}},
+                                  use_internetdb=False, primary_hosts={"example.com"})
+            self.assertEqual(data["origin_candidates"], [])
+
+    def test_cymru_names(self):
+        self.assertEqual(ipintel._cymru_origin_name("1.2.3.4"), "4.3.2.1.origin.asn.cymru.com")
+        self.assertTrue(ipintel._cymru_origin_name("2001:db8::1").endswith(".8.b.d.0.1.0.0.2.origin6.asn.cymru.com"))
+
+
+class HttpTargetSelection(unittest.TestCase):
+    def test_private_hosts_are_not_probed(self):
+        result = {"records": {"A": {"records": ["93.184.215.14"]}},
+                  "subdomains": {"resolved": {"lo.example.com": {"a": ["127.0.0.1"]}, "api.example.com": {"a": ["93.184.215.15"]},
+                                              "mixed.example.com": {"a": ["10.0.0.1", "93.184.215.16"]}}}}
+        hosts, _ = cli.collect_hosts(None, "example.com", result)
+        args = cli.build_parser().parse_args(["example.com", "-H"])
+        cli.apply_defaults(args)
+        seen = {}
+
+        def fake_probe_all(order, domain, **kwargs):
+            seen["order"] = order
+            return {"hosts": [], "probed": len(order), "skipped": 0, "alive": 0, "new_names_from_certs": []}
+
+        with mock.patch.object(cli, "build_resolver", lambda *a: mock.Mock(nameservers=["127.0.0.53"])), \
+             mock.patch.object(cli, "query", lambda r, n, t: QueryResult(n, t, "OK", records=["x"])), \
+             mock.patch.object(cli, "collect_hosts", lambda r, d, res: (hosts, {})), \
+             mock.patch.object(cli.http_probe, "probe_all", fake_probe_all):
+            out = cli.scan_target("example.com", args, None)
+        self.assertEqual(seen["order"], ["example.com", "api.example.com"])
+        self.assertEqual(out["http"]["skipped_private"], ["lo.example.com", "mixed.example.com"])
+
+
+class Propagation(unittest.TestCase):
+    def test_outliers_against_majority(self):
+        answers = {"8.8.8.8": ["1.1.1.1"], "1.1.1.1": ["1.1.1.1"], "9.9.9.9": ["6.6.6.6"]}
+
+        def fake_ask(server, name, rtype, timeout):
+            return "OK", answers[server] if rtype == "A" else [], 10.0
+
+        resolvers = [("G", "8.8.8.8", "US"), ("C", "1.1.1.1", "US"), ("Q", "9.9.9.9", "CH")]
+        with mock.patch.object(propagation, "_ask", fake_ask):
+            data = propagation.check("example.com", resolvers=resolvers)
+        self.assertEqual(data["consistency"]["A"]["agree"], 2)
+        self.assertEqual([o["resolver"] for o in data["outliers"]], ["Q"])
+
+
+class HtmlReport(unittest.TestCase):
+    def test_render_escapes_and_contains_sections(self):
+        result = {"target": "example.com", "resolver": ["127.0.0.1"], "started": "2026-01-01T00:00:00",
+                  "records": {"TXT": {"records": ['"<script>alert(1)</script>"'], "status": "OK", "ttl": 60}},
+                  "findings": [{"severity": "HIGH", "title": "Zone transfer allowed", "detail": "x"}],
+                  "stats": {"findings": 1}}
+        page = html_report.render([result])
+        self.assertIn("<!doctype html>", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertNotIn("<script>alert(1)", page)
+        self.assertIn('id="t0-records"', page)
+
+
+if __name__ == "__main__":
+    unittest.main()
