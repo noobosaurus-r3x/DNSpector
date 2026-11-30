@@ -35,7 +35,7 @@ DNSpector queries DNS directly through `dnspython` (no `dig` subprocess), checks
 
 While the scan runs, each module prints one progress line on stderr. The report comes at the end, in this order:
 
-1. **Overview**: registrar, DNS and mail providers, email authentication, DNSSEC, hosting, Microsoft 365 tenant, attack-surface counters.
+1. **Overview**: registrar, DNS and mail providers, email authentication, DNSSEC, hosting, Microsoft 365 tenant, attack-surface counters. When a platform did not answer (crt.sh, HackerTarget, AlienVault, Wayback, Shodan InternetDB, Team Cymru, RIPEstat...), a warning names it with the reason, such as timed out, rate limited or daily quota exceeded.
 2. **Findings**: grouped by severity and tagged by module (DNS, Mail, Takeover, Web, Cloud...). Informational ones are folded unless `-v`.
 3. **Assets**: one row per host, merging addresses, network, web status, title, technologies, TLS and risk flags.
 4. **Module details**: compact by default, complete with `-v`.
@@ -51,6 +51,7 @@ The HTML report is a single file with no external resources, so it opens offline
 - **Exports.** The assets table downloads as CSV, a list of URLs or a list of hosts, respecting the active filters.
 - **Findings.** Findings are grouped by severity, with informational ones folded. Module chips filter them, hosts link to their panel, and a Copy button gives the command that checks each one again (`dig`, `curl`, `whois`).
 - **Overview charts.** Small bar charts show findings by severity, web responses, hosting networks and technologies.
+- **Data sources.** The overview lists every third-party platform used, with what it returned or why it failed.
 - **Screenshots.** The gallery filters by text and status, and hosts showing the same page are grouped under one capture. Each image is embedded once, however many places show it.
 - **Search.** `Ctrl+K` or `/` searches every table and opens the sections that match. `Esc` closes the panel, the image viewer and the search.
 
@@ -115,6 +116,7 @@ cat scope.txt | dnspector -c --json
 | `--html FILE` | Write a self-contained HTML report: host panel, sortable and filterable tables, exports, copyable commands, search. See [HTML report](#html-report). |
 | `--http-limit N` | Optional cap on hosts probed by `-H`. No limit by default (`0`); set one for huge scopes or programs with strict rate limits. The report says when a cap left hosts out. |
 | `--no-internetdb` | Do not send IPs to Shodan InternetDB in `-i`. |
+| `--no-cache` | Never reuse the last result of a passive source that fails. By default, each successful source is kept for 30 days in `~/.cache/dnspector/sources`, and reused (marked "cached") when that source fails on a later scan. |
 | `--dkim-selectors a,b` | Extra DKIM selectors to try before the built-in list. |
 | `-T N` | Worker threads (default 20). |
 | `--rate N` | Max queries per second for brute force. |
@@ -163,7 +165,7 @@ www.zonetransfer.me       167.172.5.31     DigitalOcean   400 F
 
 - Severities describe the technical posture. Many bug bounty programs list missing SPF/DMARC and DNSSEC as out of scope, so check the program policy before reporting.
 - CNAME takeover hints are leads, not confirmations. Verify the service fingerprint and whether the resource can actually be claimed.
-- Passive sources rate-limit aggressively (AlienVault and Wayback in particular). Failures are reported per source and do not stop the scan.
+- Passive sources rate-limit aggressively (AlienVault and Wayback in particular), and crt.sh is often overloaded. crt.sh gets three attempts with a 60-second read timeout. Failures do not stop the scan: the overview lists them, and the last successful result of that source is reused when one exists. The number of hosts can still change a lot from one scan to the next when crt.sh, the richest source, does not answer.
 - Brute force, zone transfers and `-H` send traffic to the target's infrastructure. Stay within scope.
 - `-H` never probes hosts that resolve to loopback or private addresses, so a hostile zone cannot point the scanner at your own network.
 - `-i` sends the discovered IPs to Team Cymru, RIPEstat (fallback) and Shodan InternetDB. Use `--no-internetdb` to skip Shodan.
@@ -197,6 +199,7 @@ dnspector/
   propagation.py     public resolver comparison
   zone_transfer.py   AXFR
   subdomains.py      passive sources and resolution
+  sources.py         which platforms answered, and why the others did not
   bruteforce.py      wordlist brute force, apex and sub-zones
   ipintel.py         ASN, CDN classification, Shodan InternetDB
   http_probe.py      web probing, headers, CSP, cookies, TLS

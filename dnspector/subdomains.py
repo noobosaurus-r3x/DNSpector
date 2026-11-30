@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 import dns.resolver
@@ -15,7 +17,7 @@ import requests
 from dnspector import wayback
 from dnspector.resolver import query
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.7; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.8; +https://github.com/noobosaurus-r3x/DNSpector)"
 HTTP_TIMEOUT = 20
 
 Source = Callable[[str, requests.Session, float], set[str]]
@@ -39,10 +41,17 @@ def extract_hostnames(text: str, domain: str) -> set[str]:
 RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
-def _get(session: requests.Session, url: str, timeout: float, retries: int = 1, **kwargs: Any) -> requests.Response:
-    """GET with one retry on rate-limit / transient server errors (not on timeouts)."""
+def _get(session: requests.Session, url: str, timeout: float | tuple[float, float], retries: int = 1, retry_timeouts: bool = False,
+         **kwargs: Any) -> requests.Response:
+    """GET with retries on rate-limit / transient server errors, and on timeouts when ``retry_timeouts``."""
     for attempt in range(retries + 1):
-        response = session.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT}, **kwargs)
+        try:
+            response = session.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT}, **kwargs)
+        except (requests.Timeout, requests.ConnectionError):
+            if not retry_timeouts or attempt >= retries:
+                raise
+            time.sleep(5.0 * (attempt + 1))
+            continue
         if response.status_code in RETRY_STATUS and attempt < retries:
             retry_after = response.headers.get("Retry-After", "")
             delay = min(float(retry_after), 10.0) if retry_after.isdigit() else 3.0 * (attempt + 1)
@@ -54,7 +63,8 @@ def _get(session: requests.Session, url: str, timeout: float, retries: int = 1, 
 
 
 def src_crtsh(domain: str, session: requests.Session, timeout: float) -> set[str]:
-    response = _get(session, f"https://crt.sh/?q=%25.{domain}&output=json", timeout)
+    """crt.sh is the richest source and often overloaded: long read timeout and three attempts."""
+    response = _get(session, f"https://crt.sh/?q=%25.{domain}&output=json", (10.0, max(timeout, 60.0)), retries=2, retry_timeouts=True)
     found: set[str] = set()
     for entry in response.json():
         for name in str(entry.get("name_value", "")).splitlines():
@@ -100,13 +110,23 @@ def src_wayback(domain: str, session: requests.Session, timeout: float) -> set[s
     return extract_hostnames("\n".join(row[0] for row in data["rows"]), domain)
 
 
-def src_certspotter(domain: str, session: requests.Session, timeout: float) -> set[str]:
-    url = f"https://api.certspotter.com/v1/issuances?domain={domain}&include_subdomains=true&expand=dns_names"
-    response = _get(session, url, timeout)
+def src_certspotter(domain: str, session: requests.Session, timeout: float, pages: int = 5) -> set[str]:
+    """Unexpired certificates only; results come in pages, followed with ``after`` (a few pages stay within the free quota)."""
+    params = {"domain": domain, "include_subdomains": "true", "expand": "dns_names"}
     found: set[str] = set()
-    for entry in response.json():
-        for name in entry.get("dns_names", []):
-            found |= extract_hostnames(name, domain)
+    for page in range(pages):
+        try:
+            entries = _get(session, "https://api.certspotter.com/v1/issuances", timeout, params=params).json()
+        except (requests.RequestException, ValueError):
+            if page == 0:
+                raise
+            break  # keep the pages already read
+        for entry in entries:
+            for name in entry.get("dns_names", []):
+                found |= extract_hostnames(name, domain)
+        if not entries or entries[-1].get("id") in (None, params.get("after")):
+            break
+        params["after"] = entries[-1]["id"]
     return found
 
 
@@ -133,6 +153,7 @@ class SubdomainReport:
     per_source: dict[str, int] = field(default_factory=dict)
     host_sources: dict[str, set[str]] = field(default_factory=dict)
     source_errors: dict[str, str] = field(default_factory=dict)
+    cached: dict[str, str] = field(default_factory=dict)  # failed source -> date of the earlier result reused
     resolved: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def add(self, source: str, hosts: set[str]) -> None:
@@ -152,25 +173,66 @@ class SubdomainReport:
         }
         if self.source_errors:
             data["source_errors"] = self.source_errors
+        if self.cached:
+            data["cached"] = self.cached
         if self.resolved:
             data["resolved"] = self.resolved
         return data
 
 
-def enumerate_passive(domain: str, timeout: float = HTTP_TIMEOUT, sources: dict[str, Source] | None = None) -> SubdomainReport:
+CACHE_DAYS = 30
+
+
+def cache_path(domain: str) -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return Path(base) / "dnspector" / "sources" / f"{re.sub(r'[^a-z0-9.-]', '_', domain.lower())}.json"
+
+
+def _load_cache(domain: str) -> dict[str, Any]:
+    try:
+        data = json.loads(cache_path(domain).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cache(domain: str, data: dict[str, Any]) -> None:
+    path = cache_path(domain)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def enumerate_passive(domain: str, timeout: float = HTTP_TIMEOUT, sources: dict[str, Source] | None = None,
+                      cache: bool = True) -> SubdomainReport:
+    """Query every source in parallel. With ``cache``, a source that fails gives back its last result (30 days at most)."""
     report = SubdomainReport(domain=domain)
     sources = sources or SOURCES
     session = requests.Session()
+    fresh: dict[str, set[str]] = {}
     with ThreadPoolExecutor(max_workers=len(sources)) as pool:
         futures = {pool.submit(fn, domain, session, timeout): name for name, fn in sources.items()}
         for future in as_completed(futures):
             name = futures[future]
             try:
-                found = future.result()
-                report.add(name, found)
+                fresh[name] = future.result()
+                report.add(name, fresh[name])
             except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
                 report.source_errors[name] = str(exc).split("\n")[0][:120]
                 report.per_source[name] = 0
+    if cache:
+        stored, now = _load_cache(domain), time.time()
+        for name in report.source_errors:
+            entry = stored.get(name) or {}
+            if entry.get("hosts") and now - entry.get("time", 0) <= CACHE_DAYS * 86400:
+                report.add(name, {h for h in entry["hosts"] if h.endswith("." + domain)})
+                report.cached[name] = time.strftime("%Y-%m-%d", time.gmtime(entry["time"]))
+        stored.update({name: {"time": now, "hosts": sorted(hosts)} for name, hosts in fresh.items() if hosts})
+        _save_cache(domain, stored)
     return report
 
 

@@ -9,7 +9,7 @@ import requests
 
 
 RDAP_BOOTSTRAP = "https://rdap.org/domain/{domain}"
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.7; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.8; +https://github.com/noobosaurus-r3x/DNSpector)"
 
 
 @dataclass

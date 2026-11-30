@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from dnspector import (archive, assets, buckets, screenshots, wayback, delegations, expired, js_analysis, related, bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
+from dnspector import (archive, assets, buckets, screenshots, sources, wayback, delegations, expired, js_analysis, related, bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
                        permutations, propagation, records, subdomains, web_extras, wellknown, zone_transfer, zone_walk)
 from dnspector.resolver import QueryResult, normalize_domain, txt_strings
 from dnspector.zone_transfer import AxfrResult
@@ -1004,6 +1004,94 @@ class HtmlInteractive(unittest.TestCase):
              mock.patch.object(screenshots, "chromium_binary", lambda: None):
             browser, info = asyncio.run(screenshots._launch_with_text(P(), RuntimeError))
         self.assertIn("warning", info)
+
+
+class DataSources(unittest.TestCase):
+    def test_reason_is_plain_words(self):
+        self.assertEqual(sources.reason("HTTPSConnectionPool(host='crt.sh', port=443): Read timed out. (read timeout=15.0)"), "timed out")
+        self.assertEqual(sources.reason("502 Server Error: Bad Gateway for url: https://crt.sh/?q=x"), "server error (HTTP 502)")
+        self.assertEqual(sources.reason("429 Client Error: Too Many Requests for url: https://otx.alienvault.com/"), "rate limited (HTTP 429)")
+        self.assertEqual(sources.reason("HTTP 429"), "rate limited (HTTP 429)")
+        self.assertEqual(sources.reason("HTTPSConnectionPool(host='x', port=443): Max retries exceeded"), "unreachable")
+        self.assertEqual(sources.reason("daily free quota exceeded"), "daily free quota exceeded")
+
+    def test_collect_names_every_platform(self):
+        result = {"subdomains": {"sources": {"crt.sh": 157, "hackertarget": 50, "alienvault": 0, "wayback": 0, "axfr": 3},
+                                 "source_errors": {"crt.sh": "Read timed out.", "alienvault": "429 Client Error", "wayback": "HTTP 429"},
+                                 "cached": {"crt.sh": "2026-11-30"}},
+                  "archive": {"error": "Wayback Machine: HTTP 429", "urls": 0},
+                  "ips": {"sources": {"Team Cymru": {"ok": 0, "total": 4}, "RIPEstat": {"ok": 4, "total": 4},
+                                      "Shodan InternetDB": {"ok": 3, "total": 4}}},
+                  "related": {"crtsh": {"Acme SAS": "crt.sh unavailable"}}}
+        rows = {(r["source"], r["used_for"]): r for r in sources.collect(result)}
+        self.assertEqual(rows[("crt.sh", "subdomains")]["state"], "cached")
+        self.assertEqual(rows[("HackerTarget", "subdomains")]["state"], "ok")
+        self.assertEqual(rows[("AlienVault OTX", "subdomains")]["reason"], "rate limited (HTTP 429)")
+        self.assertIn(("Wayback Machine", "subdomains and archived URLs"), rows)  # one download, one row
+        self.assertEqual(rows[("Team Cymru", "IP owners")]["state"], "ok")  # RIPEstat filled every gap
+        self.assertEqual(rows[("Shodan InternetDB", "open ports and CVEs")]["state"], "partial")
+        self.assertEqual(rows[("crt.sh", "related domains (organisation search)")]["state"], "failed")
+        self.assertNotIn("axfr", str(rows))  # only third-party platforms are listed
+        bad = {r["source"] for r in sources.problems(list(rows.values()))}
+        self.assertEqual(bad, {"crt.sh", "AlienVault OTX", "Wayback Machine", "Shodan InternetDB"})
+
+    def test_failed_source_reuses_its_last_result(self):
+        import tempfile
+
+        def works(domain, session, timeout):
+            return {"a.example.com", "b.example.com"}
+
+        def fails(domain, session, timeout):
+            raise subdomains.requests.Timeout("Read timed out.")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", {"XDG_CACHE_HOME": tmp}):
+            subdomains.enumerate_passive("example.com", sources={"crt.sh": works})
+            report = subdomains.enumerate_passive("example.com", sources={"crt.sh": fails})
+            fresh = subdomains.enumerate_passive("example.com", sources={"crt.sh": fails}, cache=False)
+        self.assertEqual(report.subdomains, {"a.example.com", "b.example.com"})
+        self.assertIn("crt.sh", report.cached)
+        self.assertIn("crt.sh", report.source_errors)  # the failure stays visible
+        self.assertEqual(fresh.subdomains, set())
+
+    def test_crtsh_retries_timeouts(self):
+        calls = []
+
+        class Session:
+            def get(self, url, **kwargs):
+                calls.append(kwargs["timeout"])
+                if len(calls) < 3:
+                    raise subdomains.requests.Timeout("Read timed out.")
+                response = mock.Mock(status_code=200)
+                response.json.return_value = [{"name_value": "a.example.com\n*.b.example.com"}]
+                return response
+
+        with mock.patch.object(subdomains.time, "sleep", lambda s: None):
+            found = subdomains.src_crtsh("example.com", Session(), 15.0)
+        self.assertEqual(found, {"a.example.com", "b.example.com"})
+        self.assertEqual(len(calls), 3)
+        self.assertGreaterEqual(calls[0][1], 60.0)  # crt.sh gets a long read timeout
+
+    def test_certspotter_follows_pages(self):
+        pages = {None: [{"id": "1", "dns_names": ["a.example.com"]}, {"id": "2", "dns_names": ["b.example.com"]}],
+                 "2": [{"id": "3", "dns_names": ["c.example.com"]}], "3": []}
+
+        def fake_get(session, url, timeout, params=None, **kwargs):
+            response = mock.Mock()
+            response.json.return_value = pages[params.get("after")]
+            return response
+
+        with mock.patch.object(subdomains, "_get", fake_get):
+            found = subdomains.src_certspotter("example.com", None, 10.0)
+        self.assertEqual(found, {"a.example.com", "b.example.com", "c.example.com"})
+
+    def test_html_warns_about_failed_sources(self):
+        result = {"target": "example.com", "resolver": [], "started": "", "findings": [], "assets": [],
+                  "subdomains": {"count": 1, "subdomains": ["a.example.com"], "sources": {"crt.sh": 0, "hackertarget": 1},
+                                 "source_errors": {"crt.sh": "Read timed out."}}}
+        page = html_report.render([result])
+        self.assertIn("Incomplete results", page)
+        self.assertIn("crt.sh ✗ timed out", page)
+        self.assertNotIn("position:sticky;top:57px", page)  # table headers stay in place
 
 
 if __name__ == "__main__":

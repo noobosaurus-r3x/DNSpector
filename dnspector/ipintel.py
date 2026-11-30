@@ -16,7 +16,7 @@ import requests
 
 from dnspector.resolver import query, system_resolver, txt_strings
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.7; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.8; +https://github.com/noobosaurus-r3x/DNSpector)"
 
 # ASN -> network type. "cdn" = reverse proxy hiding the origin; "cloud" = hosting that is often the origin.
 CDN_ASNS = {
@@ -260,7 +260,14 @@ def enrich(ip_hosts: dict[str, set[str]], host_cnames: dict[str, list[str]] | No
         entry["ips"] += 1
         entry["hosts"].update(r["hosts"])
     asns = sorted(({**v, "hosts": len(v["hosts"])} for v in asn_summary.values()), key=lambda v: -v["ips"])
-    return {"ips": rows, "asns": asns, "origin_candidates": origin_candidates, "uses_cdn": uses_cdn}
+    sources: dict[str, dict[str, int]] = {}  # how many IPs each service answered, for the data-sources summary
+    if public:
+        sources["Team Cymru"] = {"ok": sum(1 for ip in public if ip in bulk), "total": len(public)}
+    if missing:
+        sources["RIPEstat"] = {"ok": sum(1 for v in ripe.values() if v is not None), "total": len(missing)}
+    if use_internetdb and public:
+        sources["Shodan InternetDB"] = {"ok": sum(1 for r in rows if "internetdb" in r), "total": len(public)}
+    return {"ips": rows, "asns": asns, "origin_candidates": origin_candidates, "uses_cdn": uses_cdn, "sources": sources}
 
 
 def findings(data: dict[str, Any]) -> list[dict[str, str]]:

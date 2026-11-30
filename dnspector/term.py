@@ -19,6 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from dnspector import __version__
+from dnspector.sources import problems, reason
 
 SEV_BADGE = {"CRITICAL": "bold white on red", "HIGH": "bold white on red3", "MEDIUM": "bold black on yellow3",
              "LOW": "bold black on cyan", "INFO": "white on grey30"}
@@ -127,6 +128,7 @@ class Terminal:
         if result.get("exists") is False:
             self.console.print(f"\n[red]{escape(domain)} does not exist (NXDOMAIN).[/] Only registration data was checked.")
         self.overview(result.get("overview") or {})
+        self.data_sources(result.get("data_sources") or [])
         self.findings(result.get("findings", []))
         self.assets(result.get("assets") or [], domain)
         for key, renderer in (("diff", self.diff), ("records", self.records), ("email", self.email), ("intel", self.intel),
@@ -151,6 +153,25 @@ class Terminal:
         if surface:
             self.console.print()
             self.line(surface)
+
+    def data_sources(self, rows: list[dict[str, Any]]) -> None:
+        """Names every platform that did not answer, so a thin result is never a mystery."""
+        if not rows:
+            return
+        bad = problems(rows)
+        self.console.print()
+        if not bad:
+            self.line(f"[dim]data sources: all {len(rows)} answered[/]")
+            return
+        self.line(f"[bold yellow]Incomplete data:[/] {len(bad)} of {len(rows)} sources did not answer fully")
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(no_wrap=True)
+        grid.add_column(style="dim")
+        grid.add_column(overflow="fold")
+        for r in bad:
+            color = "red" if r["state"] == "failed" else "yellow"
+            grid.add_row(f"  [{color}]{escape(r['source'])}[/]", escape(r["used_for"]), escape(r["reason"] or r["state"]))
+        self.console.print(grid)
 
     def findings(self, findings: list[dict[str, Any]]) -> None:
         counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEV_BADGE}
@@ -430,11 +451,16 @@ class Terminal:
         resolved = data.get("resolved") or {}
         alive = sum(1 for i in resolved.values() if not i.get("wildcard"))
         self.section("Subdomain sources", f"{data['count']} names" + (f" · {alive} resolve" if resolved else ""))
-        sources = []
+        parts = []
+        errors, cached = data.get("source_errors") or {}, data.get("cached") or {}
         for name, count in sorted(data.get("sources", {}).items(), key=lambda kv: -kv[1]):
-            failed = (data.get("source_errors") or {}).get(name)
-            sources.append(f"[red]{name} ✗[/]" if failed and not count else f"{name} [bold]{count}[/]")
-        self.line("  ".join(sources))
+            if name in cached:
+                parts.append(f"{escape(name)} [bold]{count}[/] [yellow](cached {escape(cached[name])})[/]")
+            elif name in errors:
+                parts.append(f"[red]{escape(name)} ✗ {escape(reason(errors[name]))}[/]")
+            else:
+                parts.append(f"{escape(name)} [bold]{count}[/]")
+        self.line("  ".join(parts))
         unresolved = sorted(set(data.get("subdomains", [])) - set(resolved)) if resolved else []
         if unresolved and self.verbose:
             self.line(f"[dim]unresolved: {escape(', '.join(unresolved))}[/]")

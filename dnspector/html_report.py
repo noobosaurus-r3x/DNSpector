@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from html import escape
 from typing import Any
 
-from dnspector import __version__
+from dnspector import __version__, sources
 
 CSS = """:root{color-scheme:light;--bg:#f5f6f8;--surface:#fff;--surface-2:#f9fafb;--border:#e4e7ec;--border-strong:#d0d5dd;--text:#101828;--text-2:#475467;
 --muted:#667085;--accent:#0e7490;--accent-weak:#e0f2f7;--focus:#0ea5e9;--code:#f2f4f7;--ok:#067647;--warn:#b54708;--bad:#b42318;
@@ -61,6 +61,15 @@ h1{font-size:24px;line-height:1.2;margin:0}h2{font-size:15px;margin:0}h3{font-si
 .card .body{padding:0 18px 18px;overflow-x:auto}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
 .charts{columns:300px;column-gap:32px;margin-top:20px}.charts>div{break-inside:avoid;margin-bottom:20px}
+.callout{border:1px solid color-mix(in srgb,var(--warn) 45%,transparent);background:color-mix(in srgb,var(--warn) 9%,var(--surface));border-radius:8px;padding:12px 14px;margin:0 0 16px}
+.callout ul{margin:6px 0 8px;padding-left:20px}.callout li{margin:2px 0}
+.srcs{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:0 24px}
+.srcs li{display:flex;align-items:baseline;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)}
+.srcs i{flex:none;width:8px;height:8px;border-radius:50%;background:var(--ok)}
+.srcs .src-failed i{background:var(--bad)}.srcs .src-partial i,.srcs .src-cached i{background:var(--warn)}
+.srcs small{display:block;color:var(--muted);font-size:11.5px}
+.srcs .res{margin-left:auto;text-align:right;font-size:12.5px;color:var(--text-2)}
+.srcs .src-failed .res{color:var(--bad)}.srcs .src-partial .res,.srcs .src-cached .res{color:var(--warn)}
 .facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
 .fact{border:1px solid var(--border);border-radius:8px;padding:10px 12px}.fact .k{color:var(--muted);font-size:11.5px}.fact .v{margin-top:2px;word-break:break-word}
 .kpis{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0 4px}.kpi{flex:1;min-width:120px;border:1px solid var(--border);border-radius:8px;padding:10px 14px}
@@ -73,7 +82,7 @@ h1{font-size:24px;line-height:1.2;margin:0}h2{font-size:15px;margin:0}h3{font-si
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--text-2)}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
-th{position:sticky;top:57px;z-index:1;background:var(--surface);font-size:11.5px;color:var(--muted);font-weight:600;white-space:nowrap;user-select:none}
+th{background:var(--surface);font-size:11.5px;color:var(--muted);font-weight:600;white-space:nowrap;user-select:none}
 th[data-sortable]{cursor:pointer}th[data-sortable]:hover{color:var(--text)}th[aria-sort=ascending]::after{content:" ▲"}th[aria-sort=descending]::after{content:" ▼"}
 tbody tr:hover td{background:var(--surface-2)}td:first-child{white-space:nowrap}.num{text-align:right;font-variant-numeric:tabular-nums}
 .mono{font-family:var(--mono);font-size:12.5px;overflow-wrap:anywhere}td:first-child .mono{overflow-wrap:normal}
@@ -500,9 +509,39 @@ def overview_block(result: dict[str, Any]) -> str:
         charts.append("<div><h3>Hosting (hosts per network)</h3>" + bars(networks.most_common(6)) + "</div>")
     if tech:
         charts.append("<div><h3>Technologies</h3>" + bars(tech.most_common(8)) + "</div>")
-    body = (f'<div class="facts">{facts}</div>' if facts else "") + (f'<div class="kpis">{kpis}</div>' if kpis else "")
+    callout, source_list = sources_block(result.get("data_sources") or sources.collect(result))
+    body = callout + (f'<div class="facts">{facts}</div>' if facts else "") + (f'<div class="kpis">{kpis}</div>' if kpis else "")
     body += f'<div class="charts">{"".join(charts)}</div>' if charts else ""
+    body += source_list
     return body or '<p class="empty">No data.</p>'
+
+
+def source_result(row: dict[str, Any]) -> str:
+    unit = row["unit"][:-1] if row["count"] == 1 and row["unit"].endswith("s") else row["unit"]
+    amount = f"{row['count']} {unit}".strip() if row["count"] is not None else "answered"
+    if row["state"] == "ok":
+        return amount
+    if row["state"] == "cached":
+        return f"{amount}, from the cache"
+    return row["reason"] or row["state"]
+
+
+def sources_block(rows: list[dict[str, Any]]) -> tuple[str, str]:
+    """A warning naming every platform that did not answer, and the list of all platforms used."""
+    if not rows:
+        return "", ""
+    bad = sources.problems(rows)
+    callout = ""
+    if bad:
+        items = "".join(f'<li><b>{e(r["source"])}</b> <span class="muted">({e(r["used_for"])})</span>: {e(r["reason"] or r["state"])}</li>'
+                        for r in bad)
+        title = "Incomplete results" if any(r["state"] != "cached" for r in bad) else "Some results come from the cache"
+        callout = (f'<div class="callout" role="status"><b>{title}.</b> {len(bad)} data source{"s" if len(bad) > 1 else ""} '
+                   f'did not answer fully:<ul>{items}</ul><span class="muted small">Running the scan again later usually fills the gap. '
+                   'A passive source that fails reuses its last result for 30 days.</span></div>')
+    items = "".join(f'<li class="src-{e(r["state"])}" title="{e(r["reason"])}"><i></i><span>{e(r["source"])}<small>{e(r["used_for"])}</small></span>'
+                    f'<span class="res">{e(source_result(r))}</span></li>' for r in rows)
+    return callout, f'<div><h3>Data sources</h3><ul class="srcs">{items}</ul></div>'
 
 
 def findings_block(findings: list[dict[str, Any]], index: int, domain: str, host_names: list[str]) -> str:
@@ -750,11 +789,17 @@ def _expired(data: dict[str, Any]) -> tuple[str, str]:
 
 
 def _subdomains(data: dict[str, Any], scope: str) -> tuple[str, str]:
-    head = " ".join(f'<span class="chip">{e(k)} <b>{v}</b></span>' for k, v in sorted(data.get("sources", {}).items(), key=lambda kv: -kv[1]))
-    errors = "".join(f'<div class="muted">{e(k)}: {e(v)}</div>' for k, v in (data.get("source_errors") or {}).items())
+    errors, cached, chips_html = data.get("source_errors") or {}, data.get("cached") or {}, []
+    for name, count in sorted(data.get("sources", {}).items(), key=lambda kv: -kv[1]):
+        if name in cached:
+            chips_html.append(f'<span class="chip warn" title="{e(errors.get(name, ""))}">{e(name)} <b>{count}</b> · cached {e(cached[name])}</span>')
+        elif name in errors:
+            chips_html.append(f'<span class="chip risk" title="{e(errors[name])}">{e(name)} ✗ {e(sources.reason(errors[name]))}</span>')
+        else:
+            chips_html.append(f'<span class="chip">{e(name)} <b>{count}</b></span>')
     resolved = data.get("resolved") or {}
     unresolved = sorted(set(data.get("subdomains", [])) - set(resolved)) if resolved else data.get("subdomains", [])
-    body = f"<div>{head}</div>{errors}"
+    body = f'<div>{" ".join(chips_html)}</div>'
     if unresolved:
         body += f'<h3>{"Unresolved" if resolved else "All"} names ({len(unresolved)})</h3><pre class="list">{e(chr(10).join(unresolved))}</pre>'
     return f'{data["count"]} names', body

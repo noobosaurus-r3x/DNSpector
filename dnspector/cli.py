@@ -14,7 +14,7 @@ from typing import Any
 from dnspector import __version__, output
 from dnspector import (archive, assets, bruteforce, buckets, checks, cloud, delegations, email_security, expired, history, screenshots,
                        html_report, http_probe, intel, ipintel, js_analysis, netblocks, permutations, propagation, records,
-                       related, subdomains, web_extras, wellknown, whois_lookup, zone_transfer, zone_walk)
+                       related, sources, subdomains, web_extras, wellknown, whois_lookup, zone_transfer, zone_walk)
 from dnspector.resolver import ResolverError, build_resolver, normalize_domain, query
 from dnspector.term import Terminal
 
@@ -89,6 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
     tuning.add_argument("--screenshot-backend", choices=("auto", "playwright", "cli"), default="auto",
                         help="force a screenshot backend (default: Playwright when installed)")
     tuning.add_argument("--no-internetdb", action="store_true", help="do not query Shodan InternetDB in -i")
+    tuning.add_argument("--no-cache", action="store_true",
+                        help="never reuse the last result of a passive source that fails (kept 30 days in ~/.cache/dnspector)")
     tuning.add_argument("-T", "--threads", type=int, default=20, help="worker threads (default: 20)")
     tuning.add_argument("--rate", type=float, default=0.0, help="max DNS queries/second for brute force (0 = unlimited)")
     tuning.add_argument("-t", "--timeout", type=float, default=5.0, metavar="SEC", help="DNS timeout in seconds (default: 5)")
@@ -364,7 +366,7 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
     discovered_cnames: dict[str, str] = zone_transfer.leaked_hosts(axfr, domain) if axfr else {}
     if exists and args.subdomain:
         with Step(term, "Passive subdomains") as step:
-            sub_report = subdomains.enumerate_passive(domain, timeout=args.http_timeout)
+            sub_report = subdomains.enumerate_passive(domain, timeout=args.http_timeout, cache=not args.no_cache)
             leaked = zone_transfer.leaked_names(axfr, domain) if axfr else set()
             if leaked:
                 sub_report.add("axfr", leaked)
@@ -372,6 +374,11 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             if walked:
                 sub_report.add("nsec", walked)
             step.summary = f"{len(sub_report.subdomains)} names from {sum(1 for v in sub_report.per_source.values() if v)} sources"
+            down = [n for n in sorted(sub_report.source_errors) if n not in sub_report.cached]
+            if sub_report.cached:
+                step.summary += f" · cached: {', '.join(sorted(sub_report.cached))}"
+            if down:
+                step.summary += f" · no answer: {', '.join(down)}"
         if args.resolve:
             with Step(term, "Resolution") as step:
                 wildcard_ips = bruteforce.detect_wildcard(resolver, domain)
@@ -544,6 +551,7 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             result["findings"] = sorted(result["findings"] + [{**f, "module": "Changes"} for f in history.findings(result["diff"])],
                                         key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
     result["assets"] = assets.build(domain, result)
+    result["data_sources"] = sources.collect(result)
     result["overview"] = assets.overview(domain, result)
     result["stats"] = compute_stats(result)
     result["finished"] = datetime.now(timezone.utc).isoformat()
