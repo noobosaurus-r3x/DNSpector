@@ -43,6 +43,8 @@ class EmailReport:
     mta_sts: str | None = None
     tls_rpt: str | None = None
     bimi: str | None = None
+    mta_sts_policy: dict[str, Any] = field(default_factory=dict)
+    tlsa: dict[str, list[str]] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
 
     def add(self, severity: str, title: str, detail: str = "") -> None:
@@ -60,6 +62,8 @@ class EmailReport:
             "mta_sts": self.mta_sts,
             "tls_rpt": self.tls_rpt,
             "bimi": self.bimi,
+            "mta_sts_policy": self.mta_sts_policy,
+            "tlsa": self.tlsa,
             "findings": [f.to_dict() for f in self.findings],
         }
 
@@ -219,8 +223,78 @@ def analyze_extras(resolver: dns.resolver.Resolver, report: EmailReport) -> None
     for text in txt_strings(query(resolver, f"default._bimi.{report.domain}", "TXT").records):
         if text.lower().startswith("v=bimi1"):
             report.bimi = text
-    if report.mx and not report.mta_sts and not all(r.split()[-1] == "." for r in report.mx):
+    real_mx = [r.split()[-1].rstrip(".").lower() for r in report.mx if r.split()[-1] != "."]
+    if real_mx and not report.mta_sts:
         report.add("LOW", "No MTA-STS policy", "Inbound SMTP TLS can be downgraded by an active attacker.")
+    if report.mta_sts:
+        check_mta_sts_policy(report, real_mx)
+    for mx in real_mx[:6]:
+        records = query(resolver, f"_25._tcp.{mx}", "TLSA").records
+        if records:
+            report.tlsa[mx] = records
+    if report.tlsa:
+        report.add("INFO", f"DANE TLSA published for {len(report.tlsa)} MX host(s)",
+                   "Inbound SMTP TLS is pinned for DANE-aware senders (requires a DNSSEC-signed MX zone).")
+
+
+def parse_mta_sts(text: str) -> dict[str, Any]:
+    policy: dict[str, Any] = {"mx": []}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "mx":
+            policy["mx"].append(value.lower())
+        elif key in ("version", "mode", "max_age"):
+            policy[key] = value.lower() if key != "max_age" else value
+    return policy
+
+
+def mx_matches(host: str, pattern: str) -> bool:
+    if pattern.startswith("*."):
+        return host.endswith(pattern[1:]) and host.count(".") == pattern.count(".")
+    return host == pattern
+
+
+def check_mta_sts_policy(report: EmailReport, real_mx: list[str], timeout: float = 10.0) -> None:
+    """Fetch https://mta-sts.<domain>/.well-known/mta-sts.txt (RFC 8461) and validate it against the live MX set."""
+    import requests
+
+    url = f"https://mta-sts.{report.domain}/.well-known/mta-sts.txt"
+    try:
+        response = requests.get(url, timeout=timeout, allow_redirects=False,
+                                headers={"User-Agent": "Mozilla/5.0 (compatible; DNSpector/2.3)"})
+    except requests.exceptions.SSLError as exc:
+        report.mta_sts_policy = {"url": url, "error": f"TLS error: {str(exc)[:100]}"}
+        report.add("MEDIUM", "MTA-STS policy is served without a valid certificate",
+                   "Senders ignore the policy, so MTA-STS gives no protection.")
+        return
+    except requests.RequestException as exc:
+        report.mta_sts_policy = {"url": url, "error": exc.__class__.__name__}
+        report.add("MEDIUM", "MTA-STS TXT record present but the policy cannot be fetched", url)
+        return
+    if response.status_code != 200 or "version" not in response.text.lower():
+        report.mta_sts_policy = {"url": url, "error": f"HTTP {response.status_code}"}
+        report.add("MEDIUM", "MTA-STS TXT record present but the policy cannot be fetched", f"{url} returned HTTP {response.status_code}")
+        return
+    policy = parse_mta_sts(response.text[:10000])
+    policy["url"] = url
+    report.mta_sts_policy = policy
+    mode = policy.get("mode", "")
+    if mode == "testing":
+        report.add("LOW", "MTA-STS policy in testing mode", "Failures are only reported; TLS downgrades are not blocked.")
+    elif mode == "none":
+        report.add("LOW", "MTA-STS policy mode is none", "The policy is disabled.")
+    elif mode != "enforce":
+        report.add("MEDIUM", f"MTA-STS policy has an invalid mode ({mode or 'missing'})")
+    uncovered = [mx for mx in real_mx if not any(mx_matches(mx, p) for p in policy["mx"])]
+    if uncovered and mode == "enforce":
+        report.add("MEDIUM", f"MX host(s) not covered by the MTA-STS policy: {', '.join(uncovered)}",
+                   "Senders enforcing MTA-STS will refuse to deliver to these hosts.")
+    try:
+        if int(policy.get("max_age", "0")) < 86400:
+            report.add("INFO", f"MTA-STS max_age is short ({policy.get('max_age')}s)", "RFC 8461 recommends weeks.")
+    except ValueError:
+        report.add("LOW", "MTA-STS max_age is not a number")
 
 
 def analyze(resolver: dns.resolver.Resolver, domain: str, selectors: list[str] | None = None) -> EmailReport:

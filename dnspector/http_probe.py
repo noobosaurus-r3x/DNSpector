@@ -15,7 +15,7 @@ import requests
 
 from dnspector import web_extras
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.2"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.3"
 MAX_BODY = 200_000
 MAX_HOPS = 6
 
@@ -191,7 +191,8 @@ def _parse_cert(der: bytes) -> dict[str, Any]:
         sans = []
     not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
     issuer = name_attr(cert.issuer, NameOID.ORGANIZATION_NAME) or name_attr(cert.issuer, NameOID.COMMON_NAME)
-    return {"subject_cn": name_attr(cert.subject, NameOID.COMMON_NAME), "issuer": issuer,
+    return {"subject_cn": name_attr(cert.subject, NameOID.COMMON_NAME), "subject_org": name_attr(cert.subject, NameOID.ORGANIZATION_NAME),
+            "issuer": issuer,
             "not_after": not_after.isoformat(), "days_left": (not_after - datetime.now(timezone.utc)).days,
             "sans": sorted({s.lower() for s in sans})}
 
@@ -231,7 +232,7 @@ def _follow(session: requests.Session, url: str, timeout: float, cookies: list[d
     """Follow redirects by hand so every hop (and its cookies) is recorded."""
     chain: list[dict[str, Any]] = []
     for _ in range(MAX_HOPS):
-        response = session.get(url, allow_redirects=False, timeout=timeout, stream=True, verify=False)
+        response = session.get(url, allow_redirects=False, timeout=(min(5.0, timeout), timeout), stream=True, verify=False)
         for raw_cookie in _set_cookies(response):
             cookies.append(parse_cookie(raw_cookie, url.startswith("https://")))
         chain.append({"url": url, "status": response.status_code, "server": response.headers.get("Server", "")})
@@ -261,8 +262,8 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
             break
     if final is None:
         result["error"] = "; ".join(errors) or "too many redirects"
-        if with_tls and not any(e.startswith("https") and "ConnectionError" in e for e in errors):
-            result["tls"] = tls_info(host, timeout=timeout)
+        if with_tls and any(e.startswith("https") and "SSLError" in e for e in errors):  # TLS answered: show why it failed
+            result["tls"] = tls_info(host, timeout=min(timeout, 6.0))
         return result
 
     raw = final.raw.read(MAX_BODY, decode_content=True) if final.raw else b""
@@ -277,7 +278,7 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
     http_upgrade: bool | None = None
     if result["chain"][0]["url"].startswith("https://"):
         try:
-            plain = session.get(f"http://{host}/", allow_redirects=False, timeout=timeout, stream=True, verify=False)
+            plain = session.get(f"http://{host}/", allow_redirects=False, timeout=(min(5.0, timeout), timeout), stream=True, verify=False)
             location = plain.headers.get("Location", "")
             http_upgrade = plain.is_redirect and location.startswith("https://")
             result["http_status"] = plain.status_code
@@ -300,6 +301,14 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
         href = re.search(r"href=[\"']([^\"']+)", icon_tag.group(0))
         if href and not href.group(1).startswith("data:"):
             result["icon"] = urljoin(final_url, href.group(1))
+    scripts = []
+    for src in re.findall(r"<script[^>]+src=[\"']([^\"']+)[\"']", body, re.I):
+        if not src.startswith(("data:", "javascript:")):
+            scripts.append(urljoin(final_url, src))
+    result["scripts"] = list(dict.fromkeys(scripts))[:30]
+    inline = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", body, re.I | re.S)
+    if inline:
+        result["inline_js"] = "\n".join(inline)[:200_000]  # analysed by -J, dropped before output
     result["grade"], result["headers"] = grade(headers, https)
     if "content-security-policy" in headers:
         result["csp"] = headers["content-security-policy"][:2000]
@@ -318,8 +327,9 @@ def probe_host(host: str, domain: str, session: requests.Session, timeout: float
         if re.search(pattern, result["title"], re.I):
             result["interesting"] = {"severity": severity, "label": label}
             break
-    if with_tls:
-        result["tls"] = tls_info(host, timeout=timeout)
+    if with_tls and (https or any(c["url"].startswith("https://") for c in result["chain"]) or
+                     any(e.startswith("https") and "SSLError" in e for e in errors)):
+        result["tls"] = tls_info(host, timeout=min(timeout, 6.0))
     return result
 
 

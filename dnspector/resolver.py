@@ -193,3 +193,15 @@ def raw_query(
     if not recurse:
         request.flags &= ~dns.flags.RD
     return dns.query.udp(request, server_ip, timeout=timeout)
+
+
+SECOND_LEVEL_SUFFIXES = {"co", "com", "net", "org", "gov", "ac", "edu", "gouv", "asso", "ltd", "plc", "or", "ne", "go",
+                         "nom", "sch", "mil", "info", "biz"}
+
+
+def registrable_domain(host: str) -> str:
+    """Best-effort registrable domain (``a.b.example.co.uk`` -> ``example.co.uk``) without a public suffix list."""
+    labels = host.lower().rstrip(".").split(".")
+    if len(labels) >= 3 and labels[-2] in SECOND_LEVEL_SUFFIXES and len(labels[-1]) == 2:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])

@@ -15,7 +15,7 @@ import requests
 
 from dnspector.resolver import query, system_resolver, txt_strings
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.2; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.3; +https://github.com/noobosaurus-r3x/DNSpector)"
 
 # ASN -> network type. "cdn" = reverse proxy hiding the origin; "cloud" = hosting that is often the origin.
 CDN_ASNS = {
@@ -179,7 +179,8 @@ def enrich(ip_hosts: dict[str, set[str]], host_cnames: dict[str, list[str]] | No
         if not addr.is_global:
             row.update({"type": "private", "provider": "private/reserved range"})
             return row
-        row.update(bulk.get(ip) or asn_lookup(resolver, ip, cache))
+        # DNS fallback only when the bulk whois failed entirely: an IP missing from a good answer is unrouted (e.g. dead:beaf::).
+        row.update(bulk.get(ip) or (asn_lookup(resolver, ip, cache) if not bulk else {}))
         cnames = [c for h in row["hosts"] for c in host_cnames.get(h, [])]
         row["type"], row["provider"] = classify(row.get("asn"), row.get("org", ""), cnames)
         row["ptr"] = ptr(resolver, ip)

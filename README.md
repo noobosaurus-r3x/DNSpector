@@ -11,7 +11,7 @@ DNSpector queries DNS directly through `dnspython` (no `dig` subprocess), checks
 | Records | `-r [TYPES]` | Queries 28 record types in parallel (A, AAAA, CNAME, MX, NS, SOA, TXT, CAA, HTTPS, SVCB, SSHFP, TLSA, DNSKEY, DS, ...). Default set when no type is given, `all` for everything. |
 | Infrastructure intel | automatic with `-r` or `-e` | Identifies third-party services from TXT verification tokens, SPF includes, MX and NS (Microsoft 365, Google Workspace, Cloudflare, HubSpot, Firebase, Notion, SentinelOne, ~60 more). Collects exposed email addresses (SOA, DMARC reports, RDAP, TXT). Analyses CAA. |
 | Registration | `-w` | RDAP first (structured, registrar abuse contact), python-whois as fallback. Flags expired or soon-to-expire domains. |
-| Email security | `-e` | SPF (mechanism analysis, recursive 10-lookup count, `+all`/`?all`/`~all`, multiple records), DMARC (policy, `pct`, `sp`), DKIM selector discovery with key size, MTA-STS, TLS-RPT, BIMI, null MX. |
+| Email security | `-e` | SPF (mechanism analysis, recursive 10-lookup count, `+all`/`?all`/`~all`, multiple records), DMARC (policy, `pct`, `sp`), DKIM selector discovery with key size, MTA-STS policy fetch and validation (mode, MX coverage, max_age), DANE TLSA on MX hosts, TLS-RPT, BIMI, null MX. |
 | Propagation | `-p` | Compares A/AAAA/MX/NS answers from 15 public resolvers worldwide, with latency and consistency. Spots geo-DNS, stale caches and filtering. |
 | Zone transfer | `-zt` | AXFR against every authoritative nameserver (IPv4 and IPv6). Leaked names feed the subdomain list and CNAME checks. |
 | Passive subdomains | `-sd` | crt.sh, CertSpotter, HackerTarget, AlienVault OTX, urlscan.io, Wayback Machine, RapidDNS, queried concurrently, with the source of every name. |
@@ -24,9 +24,22 @@ DNSpector queries DNS directly through `dnspython` (no `dig` subprocess), checks
 | NSEC zone walking | `-zw` | Enumerates every name of a zone signed with plain NSEC, like an AXFR. Detects NSEC3 and synthetic answers (Cloudflare) and stops cleanly. |
 | Permutations | `-P` | Generates variants of names already discovered (environment swaps, number increments, prefixes, new levels) and resolves them, with wildcard filtering. No wordlist involved. |
 | Netblocks | `-N` | Finds the organisation's own ranges from SPF `ip4`/`ip6`, whois owners (RIPEstat) and ASNs named after the brand, then sweeps PTR records over them. |
-| Posture checks | `-c` | Wildcard DNS, DNSSEC chain (DS vs DNSKEY), nameserver health (lame delegation, authoritative flag, SOA serial drift, parent/child NS mismatch), open recursion on authoritative servers, reverse DNS, CNAME takeover hints for ~80 services, and takeover confirmation: NXDOMAIN on a claimable service or the provider's "unclaimed" page for ~55 services. |
+| Cloud buckets | `-B` | S3, Google Cloud Storage, Azure Blob and DigitalOcean Spaces buckets named after the brand or seen in JavaScript. Records only whether they exist and are listable; nothing is downloaded. |
+| JavaScript | `-J` | Scripts loaded by the probed pages: API endpoints, hostnames, cloud storage, secrets (AWS, Stripe, GitHub, Slack, SendGrid, private keys... always masked) and exposed source maps. Implies `-H`. |
+| Related domains | `-R` | Other root domains of the organisation: certificates issued to the same organisation (crt.sh) and the brand on ~30 TLDs, with ownership evidence (identical nameservers, shared MX or IP). |
+| Archived URLs | `-U` | Wayback Machine URLs sorted into sensitive files (`.env`, `.sql`, `.bak`...), admin and debug paths, API paths and interesting parameter names. |
+| Posture checks | `-c` | Wildcard DNS, DNSSEC chain (DS vs DNSKEY), nameserver health (lame delegation, authoritative flag, SOA serial drift, parent/child NS mismatch), open recursion on authoritative servers, reverse DNS, deprecated DNSSEC algorithms, SHA-1-only DS and signatures about to expire. Takeovers: CNAME confirmation (NXDOMAIN on a claimable service or the provider's "unclaimed" page, ~55 services), broken sub-zone delegations and NS takeover candidates on Route 53, Azure, DigitalOcean, Google Cloud DNS and others, and referenced domains (CNAME, MX, NS, SPF include, DMARC reports, SRV) that are unregistered. |
 
-Every scan ends with a severity-sorted summary. Output is available as a terminal view, plain text, JSON and a self-contained HTML report. With `--diff`, each scan is saved and compared with the previous one (new subdomains, records, IPs, web services, findings).
+## Output
+
+While the scan runs, each module prints one progress line on stderr. The report comes at the end, in this order:
+
+1. **Overview**: registrar, DNS and mail providers, email authentication, DNSSEC, hosting, Microsoft 365 tenant, attack-surface counters.
+2. **Findings**: grouped by severity and tagged by module (DNS, Mail, Takeover, Web, Cloud...). Informational ones are folded unless `-v`.
+3. **Assets**: one row per host, merging addresses, network, web status, title, technologies, TLS and risk flags.
+4. **Module details**: compact by default, complete with `-v`.
+
+The same structure is used for plain text (`-o report.txt`), JSON (`--json`) and the self-contained HTML report (`--html`), which adds a grouped sidebar, severity and text filters on findings and assets, and collapsible details. With `--diff`, each scan is saved and compared with the previous one (new subdomains, records, IPs, web services, findings).
 
 None of the modules needs an API key.
 
@@ -80,7 +93,7 @@ cat scope.txt | dnspector -c --json
 | `-n NS` | Resolver or nameserver to query (IP or hostname). |
 | `-iL FILE` | Read targets from a file. `*.` prefixes and comments are handled. |
 | `-a` | Run every light module. |
-| `-A` | `-a` plus permutations and netblocks. Brute force stays separate: add `-b` explicitly. |
+| `-A` | `-a` plus permutations, netblocks, buckets and JavaScript. Brute force stays separate: add `-b` explicitly. |
 | `--diff` / `--save` | Compare with the last saved scan, or just save it. History lives in `~/.local/share/dnspector/scans` (`--state-dir`), readable by you only. |
 | `--perm-limit N` / `--walk-limit N` / `--ptr-limit N` | Caps for `-P`, `-zw` and `-N`. |
 | `--no-verify-takeover` | In `-c`, do not fetch pages to confirm takeover fingerprints. |
@@ -102,23 +115,33 @@ Run `dnspector -h` for the full list.
 ## Example output
 
 ```
-Zone transfer (AXFR)  2 nameserver address(es) tested ─────────────────────────────
-Nameserver          IP             Result
-───────────────────────────────────────────────────────
-nsztm1.digi.ninja   81.4.108.41    ALLOWED · 52 records
-nsztm2.digi.ninja   5.196.105.10   ALLOWED · 52 records
+Scanning zonetransfer.me via 127.0.0.53
+  ✓ DNS records                15 records  0.3s
+  ✓ Zone transfer              ALLOWED on 2 server(s)  0.1s
+  ✓ Passive subdomains         35 names from 5 sources  10.4s
+  ✓ IP intelligence            16 IPs in 12 networks  0.5s
+  ✓ Web services               4/14 answered  23.8s
 
-Summary  zonetransfer.me ──────────────────────────────────────────────────────────
-    15            2            35           16            16             4            9
-DNS records    services    subdomains    resolving    unique IPs    web services  findings
-HIGH 2  MEDIUM 2  LOW 5  INFO 3
-╭──────────┬───────────────────────────────────────────────────────────┬──────────────────────╮
-│ Severity │ Finding                                                   │ Detail               │
-├──────────┼───────────────────────────────────────────────────────────┼──────────────────────┤
-│ HIGH     │ Zone transfer allowed on nsztm1.digi.ninja (81.4.108.41)  │ 52 records disclosed │
-│ MEDIUM   │ No DMARC record                                           │ SPF/DKIM failures... │
-│ LOW      │ Incomplete TLS certificate chain on zonetransfer.me       │ intermediate cert... │
-╰──────────┴───────────────────────────────────────────────────────────┴──────────────────────╯
+──────────────────────────────  DNSpector · zonetransfer.me  ──────────────────────────────
+
+▌ Overview
+  Registrar         Mesh Digital Limited · expires 2028-12-27
+  Mail              Google Workspace
+  Email auth        SPF missing · DMARC missing
+  Web hosting       DigitalOcean (cloud)
+
+  35 subdomains   17 live hosts   4 web services   16 IPs
+
+▌ Findings  2 high  2 medium  6 low  3 info
+ HIGH  DNS           Zone transfer allowed on nsztm1.digi.ninja (81.4.108.41)
+                     52 records disclosed
+ MED   Mail          No DMARC record
+                     SPF/DKIM failures are not enforced, so spoofed From: headers are often delivered.
+
+▌ Assets  17 hosts · 4 web services
+Host                      Address          Network        Web     Title / tech            Flags
+staging.zonetransfer.me   52.222.201.100   Cloudfront     403 F   ERROR: The request...   non-prod
+www.zonetransfer.me       167.172.5.31     DigitalOcean   400 F
 ```
 
 ## Notes
@@ -132,6 +155,8 @@ HIGH 2  MEDIUM 2  LOW 5  INFO 3
 - `-C` queries Microsoft and the SaaS platforms about the brand name. SaaS tenants are guesses from the name: confirm ownership before using them. Firebase checks only record whether a resource is readable; no content is downloaded.
 - `-b` and `-P` send thousands of queries. Home routers often throttle after a burst, so use `-n 1.1.1.1` or `--rate`.
 - Takeover confirmations come from community fingerprints. Always verify by hand before reporting.
+- `-J` never prints a full secret, only its first and last characters. Validate a key only if the program rules allow it.
+- `-B` and `-R` guess names from the brand: a bucket or a domain named after the target does not prove ownership.
 - Some public resolvers geo-block certain countries and answer REFUSED. Propagation reports this instead of treating it as a DNS problem.
 
 ## Development
@@ -167,6 +192,13 @@ dnspector/
   netblocks.py       organisation netblocks and PTR sweep
   web_extras.py      favicon hash, security.txt, robots.txt, sitemap
   history.py         scan history and diff
+  delegations.py     sub-zone delegations and NS takeover candidates
+  expired.py         unregistered domains referenced by the target
+  buckets.py         cloud storage named after the brand
+  js_analysis.py     JavaScript endpoints, hosts, storage, secrets
+  related.py         related root domains
+  archive.py         Wayback Machine URL analysis
+  assets.py          consolidated host view and overview
   term.py            terminal renderer (rich)
   html_report.py     self-contained HTML report
   output.py          JSON serialisation

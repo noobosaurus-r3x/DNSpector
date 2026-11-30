@@ -11,6 +11,8 @@ from typing import Any
 
 import dns.exception
 import dns.flags
+import dns.message
+import dns.query
 import dns.rcode
 import dns.rdatatype
 import dns.resolver
@@ -207,7 +209,7 @@ def verify_takeover(host: str, info: dict[str, Any], timeout: float = 8.0) -> di
     for scheme in ("https", "http"):
         try:
             response = requests.get(f"{scheme}://{host}/", timeout=timeout, verify=False, allow_redirects=True,
-                                    headers={"User-Agent": "Mozilla/5.0 DNSpector/2.2"}, stream=True)
+                                    headers={"User-Agent": "Mozilla/5.0 DNSpector/2.3"}, stream=True)
             body = response.raw.read(150_000, decode_content=True).decode(errors="replace")
             response.close()
         except Exception:
@@ -273,10 +275,53 @@ def check_wildcard(resolver: dns.resolver.Resolver, report: ChecksReport) -> Non
         report.add("INFO", "Wildcard DNS detected", f"Random subdomains resolve to {', '.join(report.wildcard['answers'])}; brute-force results need filtering.")
 
 
+DEPRECATED_ALGORITHMS = {1: "RSAMD5", 3: "DSA", 5: "RSASHA1", 6: "DSA-NSEC3-SHA1", 7: "RSASHA1-NSEC3-SHA1", 12: "ECC-GOST"}
+
+
+def signature_validity(resolver: dns.resolver.Resolver, domain: str, timeout: float = 5.0) -> dict[str, Any] | None:
+    """RRSIG over the apex SOA, asked straight to an authoritative server."""
+    import time as _time
+
+    for ns in query(resolver, domain, "NS").records[:2]:
+        for ip in resolve_host_ips(ns.rstrip("."), timeout)[:1]:
+            request = dns.message.make_query(domain, "SOA", want_dnssec=True)
+            request.flags &= ~dns.flags.RD
+            try:
+                response = dns.query.udp(request, ip, timeout=timeout)
+            except (dns.exception.DNSException, OSError):
+                continue
+            for rrset in response.answer:
+                if rrset.rdtype == dns.rdatatype.RRSIG:
+                    sig = rrset[0]
+                    now = _time.time()
+                    return {"algorithm": int(sig.algorithm), "inception": int(sig.inception), "expiration": int(sig.expiration),
+                            "window_hours": round((sig.expiration - sig.inception) / 3600, 1),
+                            "remaining_hours": round((sig.expiration - now) / 3600, 1)}
+    return None
+
+
 def check_dnssec(resolver: dns.resolver.Resolver, report: ChecksReport) -> None:
     ds = query(resolver, report.domain, "DS")
     dnskey = query(resolver, report.domain, "DNSKEY")
     report.dnssec = {"ds_at_parent": ds.records, "dnskey": dnskey.records, "signed": bool(ds.records and dnskey.records)}
+    algorithms = sorted({int(r.split()[2]) for r in dnskey.records if len(r.split()) > 2 and r.split()[2].isdigit()})
+    report.dnssec["algorithms"] = algorithms
+    for alg in algorithms:
+        if alg in DEPRECATED_ALGORITHMS:
+            report.add("LOW", f"Deprecated DNSSEC algorithm {alg} ({DEPRECATED_ALGORITHMS[alg]})",
+                       "RFC 8624 says not to sign with it; move to ECDSAP256SHA256 (13) or Ed25519 (15).")
+    digests = {r.split()[2] for r in ds.records if len(r.split()) > 3}
+    if digests and digests <= {"1"}:
+        report.add("LOW", "DS record uses only a SHA-1 digest", "Publish a SHA-256 (type 2) DS record.")
+    if dnskey.records:
+        validity = signature_validity(resolver, report.domain)
+        if validity:
+            report.dnssec["signature"] = validity
+            if validity["remaining_hours"] < 0:
+                report.add("HIGH", "DNSSEC signatures have expired", "Validating resolvers return SERVFAIL for the whole domain.")
+            elif validity["window_hours"] >= 168 and validity["remaining_hours"] < 72:
+                report.add("MEDIUM", f"DNSSEC signatures expire in {validity['remaining_hours']:.0f} hours",
+                           "Re-signing may be broken; validating resolvers will fail once they expire.")
     if ds.records and dnskey.records:
         report.add("INFO", "DNSSEC enabled (DS at parent + DNSKEY in zone)")
     elif dnskey.records and not ds.records:

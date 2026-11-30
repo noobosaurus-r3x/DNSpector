@@ -64,7 +64,7 @@ def whois_owner(session: requests.Session, ip: str, timeout: float) -> dict[str,
 def find_ranges(resolver: dns.resolver.Resolver, domain: str, brands: list[str], ip_rows: list[dict[str, Any]],
                 timeout: float = 15.0) -> list[dict[str, str]]:
     session = requests.Session()
-    session.headers["User-Agent"] = "DNSpector/2.2 (+https://github.com/noobosaurus-r3x/DNSpector)"
+    session.headers["User-Agent"] = "DNSpector/2.3 (+https://github.com/noobosaurus-r3x/DNSpector)"
     ranges: dict[str, dict[str, str]] = {}
     for item in spf_ranges(resolver, domain):
         ranges.setdefault(item["cidr"], item)

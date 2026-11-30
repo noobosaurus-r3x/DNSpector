@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from dnspector import (bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
+from dnspector import (archive, assets, buckets, delegations, expired, js_analysis, related, bruteforce, checks, cli, cloud, email_security, history, html_report, http_probe, intel, ipintel, netblocks,
                        permutations, propagation, records, subdomains, web_extras, wellknown, zone_transfer, zone_walk)
 from dnspector.resolver import QueryResult, normalize_domain, txt_strings
 from dnspector.zone_transfer import AxfrResult
@@ -537,6 +537,132 @@ class History(unittest.TestCase):
             path = history.save(Path(tmp), {"target": "example.com", "started": "x"})
             self.assertEqual(oct(path.stat().st_mode)[-3:], "600")
             self.assertEqual(history.latest(Path(tmp), "example.com")[1]["started"], "x")
+
+
+class Delegations(unittest.TestCase):
+    def test_provider_detection(self):
+        self.assertEqual(delegations.provider_of("ns-123.awsdns-45.com."), ("AWS Route 53", "edge"))
+        self.assertEqual(delegations.provider_of("ns1.digitalocean.com"), ("DigitalOcean", "vulnerable"))
+        self.assertIsNone(delegations.provider_of("ns1.example.com"))
+
+    def test_findings_rank_claimable_providers_high(self):
+        data = {"delegations": [
+            {"zone": "dev.example.com", "ns": ["ns1.digitalocean.com"], "healthy": False, "provider": "DigitalOcean", "claimable": "vulnerable",
+             "servers": [{"ns": "ns1.digitalocean.com", "status": "REFUSED"}]},
+            {"zone": "old.example.com", "ns": ["ns.old.example.com"], "healthy": False, "servers": [{"ns": "ns.old.example.com", "status": "timeout"}]},
+            {"zone": "ok.example.com", "ns": ["ns1.example.net"], "healthy": True, "servers": [{"ns": "ns1.example.net", "status": "ok"}]}]}
+        found = {f["title"]: f["severity"] for f in delegations.findings(data)}
+        self.assertEqual(found, {"NS delegation takeover candidate: dev.example.com (DigitalOcean)": "HIGH",
+                                 "Lame delegation: old.example.com": "LOW"})
+
+
+class ExpiredReferences(unittest.TestCase):
+    def test_collects_external_references_only(self):
+        result = {"records": {"MX": {"records": ["10 mx.mailvendor.io."]}, "NS": {"records": ["ns1.example.com."]}, "CNAME": {"records": []}},
+                  "subdomains": {"resolved": {"shop.example.com": {"cname": "shops.gone-vendor.com"}}},
+                  "email": {"dmarc_tags": {"rua": "mailto:d@reports.io,mailto:x@example.com"}}}
+        with mock.patch.object(expired, "spf_tree", lambda r, d: {"_spf.oldmailer.net"}):
+            refs = expired.collect_references(None, "example.com", result)
+        self.assertEqual(refs, {"mx.mailvendor.io": {"MX"}, "shops.gone-vendor.com": {"CNAME"}, "_spf.oldmailer.net": {"SPF include"},
+                                "reports.io": {"DMARC report"}})
+
+    def test_findings_severity_follows_reference_kind(self):
+        data = {"domains": [{"domain": "oldmailer.net", "hosts": ["_spf.oldmailer.net"], "kinds": ["SPF include"], "state": "unregistered"},
+                            {"domain": "fine.com", "hosts": ["mx.fine.com"], "kinds": ["MX"], "state": "registered"},
+                            {"domain": "maybe.xyz", "hosts": ["a.maybe.xyz"], "kinds": ["CNAME"], "state": "available?"}]}
+        found = {f["title"].split(" is ")[0]: f["severity"] for f in expired.findings(data)}
+        self.assertEqual(found, {"Referenced domain oldmailer.net": "HIGH", "Referenced domain maybe.xyz": "MEDIUM"})
+
+
+class Buckets(unittest.TestCase):
+    def test_states(self):
+        self.assertIsNone(buckets._state(404, "<Code>NoSuchBucket</Code>"))
+        self.assertEqual(buckets._state(403, "<Code>AccessDenied</Code>"), "exists (private)")
+        self.assertEqual(buckets._state(301, "<Code>PermanentRedirect</Code>"), "exists (private)")
+        self.assertEqual(buckets._state(200, "<ListBucketResult xmlns=...>"), "PUBLIC LIST")
+
+    def test_only_referenced_buckets_are_attributed(self):
+        data = {"found": [{"provider": "AWS S3", "name": "acme-www", "url": "u1", "state": "PUBLIC LIST", "source": "guessed from the brand"},
+                          {"provider": "AWS S3", "name": "acme-assets", "url": "u2", "state": "PUBLIC LIST", "source": "referenced by the target"}]}
+        found = {f["severity"]: f["title"] for f in buckets.findings(data)}
+        self.assertEqual(found["HIGH"], "Publicly listable AWS S3 bucket referenced by the target: acme-assets")
+        self.assertIn("1 publicly listable bucket(s) match brand-like names", found["INFO"])
+
+    def test_candidate_names_are_valid_bucket_names(self):
+        names = buckets.candidate_names(["acme"], ["Acme_Bad", "acme-cdn"])
+        self.assertIn("acme-backup", names)
+        self.assertNotIn("Acme_Bad", names)
+        self.assertEqual(len(names), len(set(names)))
+
+
+class JavaScript(unittest.TestCase):
+    def test_extraction_and_masking(self):
+        text = ('fetch("/api/v2/users"); u="https://internal.example.com/v1/x"; k="AKIAABCDEFGHIJKLMNOP"; '
+                's="https://acme-assets.s3.amazonaws.com/logo.png"; t="sk_live_' + "a" * 24 + '"')
+        found = js_analysis.analyze_text(text, "example.com")
+        self.assertEqual(found["endpoints"], {"/api/v2/users", "/v1/x"})
+        self.assertEqual(found["hosts"], {"internal.example.com"})
+        self.assertEqual(found["buckets"], {"acme-assets"})
+        values = {s["type"]: s["value"] for s in found["secrets"]}
+        self.assertEqual(values["AWS access key ID"], "AKIA…MNOP")
+        self.assertNotIn("a" * 24, " ".join(values.values()))  # never the full secret
+
+    def test_findings_skip_known_hosts(self):
+        data = {"secrets": [{"type": "Stripe live secret key", "value": "sk_l…aaaa", "severity": "HIGH", "file": "app.js"}],
+                "hosts": ["a.example.com", "b.example.com"], "endpoints": [], "source_maps": []}
+        titles = {f["title"] for f in js_analysis.findings(data, {"a.example.com"})}
+        self.assertIn("Stripe live secret key exposed in JavaScript", titles)
+        self.assertIn("1 new hostname(s) referenced in JavaScript", titles)
+
+
+class RelatedAndArchive(unittest.TestCase):
+    def test_organisations_skip_redacted(self):
+        result = {"whois": {"registrant": {"organization": "REDACTED FOR PRIVACY"}},
+                  "http": {"hosts": [{"tls": {"subject_org": "Acme Corp"}}]}}
+        self.assertEqual(related.organisations(result), ["Acme Corp"])
+
+    def test_archive_classification(self):
+        rows = [["https://x.example.com/backup.sql", "200", "text/plain"], ["https://example.com/admin/?next=/a", "302", "text/html"],
+                ["https://api.example.com/v1/users/42?id=1", "200", "application/json"]]
+        data = archive.analyze(rows, "example.com", {"example.com"})
+        self.assertEqual([u["url"] for u in data["sensitive"]], ["https://x.example.com/backup.sql"])
+        self.assertEqual(data["api_endpoints"], ["api.example.com/v1/users/{id}"])
+        self.assertEqual(set(data["interesting_params"]), {"next", "id"})
+        self.assertEqual(data["new_hosts"], ["api.example.com", "x.example.com"])
+
+
+class MailAndDnssec(unittest.TestCase):
+    def test_mta_sts_parsing_and_mx_matching(self):
+        policy = email_security.parse_mta_sts("version: STSv1\nmode: enforce\nmx: mx1.example.com\nmx: *.mail.example.net\nmax_age: 604800")
+        self.assertEqual((policy["mode"], policy["mx"]), ("enforce", ["mx1.example.com", "*.mail.example.net"]))
+        self.assertTrue(email_security.mx_matches("a.mail.example.net", "*.mail.example.net"))
+        self.assertFalse(email_security.mx_matches("a.b.mail.example.net", "*.mail.example.net"))
+
+    def test_deprecated_algorithm_and_short_lived_signatures(self):
+        table = {("example.com", "DS"): ["1 7 1 abcd"], ("example.com", "DNSKEY"): ["257 3 7 AwEAAa"]}
+        report = checks.ChecksReport(domain="example.com")
+        with mock.patch.object(checks, "query", fake_query_factory(table)), \
+             mock.patch.object(checks, "signature_validity", lambda r, d: {"window_hours": 48, "remaining_hours": 20}):
+            checks.check_dnssec(None, report)
+        titles = [f.title for f in report.findings]
+        self.assertIn("Deprecated DNSSEC algorithm 7 (RSASHA1-NSEC3-SHA1)", titles)
+        self.assertIn("DS record uses only a SHA-1 digest", titles)
+        self.assertFalse(any("expire" in t for t in titles))  # online signing with a 48h window is normal
+
+
+class AssetsView(unittest.TestCase):
+    def test_merges_modules_and_ranks_risky_hosts_first(self):
+        result = {"records": {"A": {"records": ["192.0.2.1"]}},
+                  "subdomains": {"subdomains": ["a.example.com", "old.example.com"], "host_sources": {"a.example.com": ["crt.sh"]},
+                                 "resolved": {"a.example.com": {"a": ["192.0.2.2"]}, "old.example.com": {"cname": "gone.io", "dangling": True}}},
+                  "ips": {"ips": [{"ip": "192.0.2.2", "provider": "Acme Cloud", "type": "cloud", "asn": 64500, "hosts": ["a.example.com"]}]},
+                  "http": {"hosts": [{"host": "a.example.com", "status": 200, "title": "Admin", "url": "https://a.example.com/",
+                                      "chain": [{"status": 200}], "grade": "F", "non_production": False}]}}
+        rows = assets.build("example.com", result)
+        self.assertEqual(rows[0]["host"], "old.example.com")
+        self.assertIn("dangling CNAME", rows[0]["flags"])
+        web = next(r for r in rows if r["host"] == "a.example.com")
+        self.assertEqual((web["network"], web["http"]["title"], web["sources"]), ("Acme Cloud", "Admin", ["crt.sh"]))
 
 
 class HtmlReport(unittest.TestCase):

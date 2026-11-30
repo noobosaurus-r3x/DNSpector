@@ -14,7 +14,7 @@ import requests
 
 from dnspector.resolver import query
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.2; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.3; +https://github.com/noobosaurus-r3x/DNSpector)"
 HTTP_TIMEOUT = 20
 
 Source = Callable[[str, requests.Session, float], set[str]]

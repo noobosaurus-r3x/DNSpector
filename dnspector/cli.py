@@ -6,15 +6,16 @@ import argparse
 import ipaddress
 import re
 import sys
+import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from dnspector import __version__, output
-from dnspector import (bruteforce, checks, cloud, email_security, history, html_report, http_probe, intel, ipintel,
-                       netblocks, permutations, propagation, records, subdomains, web_extras, wellknown, whois_lookup,
-                       zone_transfer, zone_walk)
+from dnspector import (archive, assets, bruteforce, buckets, checks, cloud, delegations, email_security, expired, history,
+                       html_report, http_probe, intel, ipintel, js_analysis, netblocks, permutations, propagation, records,
+                       related, subdomains, web_extras, wellknown, whois_lookup, zone_transfer, zone_walk)
 from dnspector.resolver import ResolverError, build_resolver, normalize_domain, query
 from dnspector.term import Terminal
 
@@ -47,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     modules.add_argument("-w", "--whois", action="store_true", help="registration data (RDAP, WHOIS fallback)")
     modules.add_argument("-e", "--email", action="store_true", help="SPF / DMARC / DKIM / MTA-STS analysis")
     modules.add_argument("-c", "--checks", action="store_true",
-                         help="wildcard, DNSSEC, nameserver health, open recursion, CNAME takeover detection and confirmation")
+                         help="DNSSEC, nameservers, delegations, takeovers, expired referenced domains, wildcard")
     modules.add_argument("-p", "--propagation", action="store_true", help="compare answers from 15 public resolvers")
     modules.add_argument("-zt", "--zone-transfer", action="store_true", help="AXFR against every nameserver")
     modules.add_argument("-zw", "--zone-walk", action="store_true", help="DNSSEC NSEC zone walking (lists every name of NSEC-signed zones)")
@@ -59,14 +60,18 @@ def build_parser() -> argparse.ArgumentParser:
     modules.add_argument("-P", "--permutations", action="store_true",
                          help="permutations of names already discovered (dev/prod swaps, numbers, prefixes)")
     modules.add_argument("-N", "--netblocks", action="store_true", help="netblocks owned by the organisation + PTR sweep")
+    modules.add_argument("-B", "--buckets", action="store_true", help="S3 / GCS / Azure / Spaces buckets named after the brand")
+    modules.add_argument("-J", "--js", action="store_true", help="analyse JavaScript: endpoints, hosts, buckets, secrets, source maps (implies -H)")
+    modules.add_argument("-R", "--related", action="store_true", help="related root domains (certificate organisation, other TLDs)")
+    modules.add_argument("-U", "--urls", action="store_true", help="archived URLs: sensitive files, admin paths, parameters")
     modules.add_argument("-i", "--ip-intel", action="store_true",
                          help="ASN/org/country per IP, CDN vs origin, open ports from Shodan InternetDB")
     modules.add_argument("-H", "--http", action="store_true",
                          help="probe web services: status, title, tech/WAF, headers, CSP, cookies, TLS certificate")
     modules.add_argument("-a", "--all", action="store_true",
-                         help="every light module (-r all -w -e -c -p -zt -zw -s -C -sd --resolve -i -H)")
+                         help="every light module (-r all -w -e -c -p -zt -zw -s -C -R -U -sd --resolve -i -H)")
     modules.add_argument("-A", "--aggressive", action="store_true",
-                         help="-a plus -P and -N; brute force stays separate (add -b explicitly)")
+                         help="-a plus -P -N -B -J; brute force stays separate (add -b explicitly)")
 
     tuning = parser.add_argument_group("tuning")
     tuning.add_argument("--resolve", action="store_true", help="resolve passive subdomains and check their CNAMEs (implies -sd)")
@@ -132,17 +137,19 @@ def collect_targets(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 def apply_defaults(args: argparse.Namespace) -> None:
     if args.aggressive:  # brute force is deliberately left out: it only runs with an explicit -b
         args.all = True
-        args.permutations = args.netblocks = True
+        args.permutations = args.netblocks = args.buckets = args.js = True
     if args.all:
         args.records = args.records if args.records else ["all"]
-        for flag in ("whois", "email", "checks", "propagation", "zone_transfer", "zone_walk", "srv", "cloud",
-                     "subdomain", "resolve", "ip_intel", "http"):
+        for flag in ("whois", "email", "checks", "propagation", "zone_transfer", "zone_walk", "srv", "cloud", "related",
+                     "urls", "subdomain", "resolve", "ip_intel", "http"):
             setattr(args, flag, True)
     if args.resolve:
         args.subdomain = True
+    if args.js:
+        args.http = True
     selected = any((args.records is not None, args.whois, args.email, args.checks, args.propagation, args.zone_transfer,
                     args.zone_walk, args.srv, args.cloud, args.subdomain, args.bruteforce, args.permutations,
-                    args.netblocks, args.ip_intel, args.http))
+                    args.netblocks, args.ip_intel, args.http, args.buckets, args.js, args.related, args.urls))
     if not selected:
         args.records = []
 
@@ -217,185 +224,204 @@ def finding_dicts(items) -> list[dict[str, str]]:
     return [i if isinstance(i, dict) else i.to_dict() for i in items]
 
 
+class Step:
+    """Spinner while a module runs, then one compact progress line (module, summary, duration)."""
+
+    def __init__(self, term: Terminal | None, label: str) -> None:
+        self.term, self.label, self.summary, self.live = term, label, "", None
+
+    def __enter__(self) -> "Step":
+        self.start = time.monotonic()
+        if self.term is not None:
+            self._ctx = self.term.status(self.label)
+            self.live = self._ctx.__enter__()
+        return self
+
+    def update(self, message: str) -> None:
+        if self.live is not None and hasattr(self.live, "update"):
+            self.live.update(f"[cyan]{message}")
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.term is not None:
+            self._ctx.__exit__(*exc)
+            if exc[0] is None:
+                self.term.progress(self.label, self.summary, time.monotonic() - self.start)
+
+
+TAKEOVER_TITLES = ("Subdomain takeover", "Possible subdomain takeover", "Dangling CNAME", "NS delegation takeover",
+                   "Referenced domain", "Lame delegation")
+
+
 def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) -> dict[str, Any]:
-    show = term is not None
-    status = term.status if term else (lambda _message: nullcontext())
     result: dict[str, Any] = {"target": domain, "started": datetime.now(timezone.utc).isoformat()}
     findings: list[dict[str, str]] = []
+
+    def add(items, module: str) -> None:
+        for item in finding_dicts(items):
+            tag = "Takeover" if item["title"].startswith(TAKEOVER_TITLES) else module
+            findings.append({**item, "module": tag})
+
     try:
         resolver = build_resolver(args.nameserver or None, args.timeout)
     except ResolverError as exc:
-        if show:
+        if term:
             term.error(str(exc))
         result["error"] = str(exc)
         return result
     result["resolver"] = list(resolver.nameservers)
-    if show:
-        term.target(domain, result["resolver"], result["started"])
+    if term:
+        term.scan_header(domain, result["resolver"])
 
     exists = query(resolver, domain, "SOA").status != "NXDOMAIN"
     result["exists"] = exists
     if not exists:
-        if show:
-            term.error(f"{domain} does not exist (NXDOMAIN): DNS modules skipped")
-        findings.append({"severity": "INFO", "title": "Domain does not exist (NXDOMAIN)",
-                         "detail": "If the target references it (links, CNAMEs, NS), check whether it can be registered."})
+        add([{"severity": "INFO", "title": "Domain does not exist (NXDOMAIN)",
+              "detail": "If the target references it (links, CNAMEs, NS), check whether it can be registered."}], "DNS")
 
     if exists and args.records is not None:
         types, invalid = records.normalize_record_types(args.records)
-        if invalid and show:
+        if invalid and term:
             term.warn(f"ignored unknown record types: {', '.join(invalid)}")
-        with status("querying records"):
+        with Step(term, "DNS records") as step:
             result["records"] = records.to_dict(records.enumerate_records(resolver, domain, types, threads=min(args.threads, 16)))
-        if show:
-            term.records(result["records"])
+            step.summary = f"{sum(len(r.get('records', [])) for r in result['records'].values())} records"
 
     if args.whois:
-        with status("RDAP / WHOIS lookup"):
+        with Step(term, "Registration") as step:
             info = whois_lookup.lookup(domain, timeout=args.http_timeout)
-        result["whois"] = info.to_dict()
-        if show:
-            term.whois(result["whois"])
+            result["whois"] = info.to_dict()
+            step.summary = info.registrar or info.error or ""
         if info.expiration_date:
             try:
                 expires = datetime.fromisoformat(info.expiration_date.replace("Z", "+00:00"))
                 expires = expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)
                 days = (expires - datetime.now(timezone.utc)).days
                 if days < 0:
-                    findings.append({"severity": "HIGH", "title": f"Domain registration expired {-days} days ago", "detail": "May be available for registration."})
+                    add([{"severity": "HIGH", "title": f"Domain registration expired {-days} days ago", "detail": "May be available for registration."}], "Registration")
                 elif days < 30:
-                    findings.append({"severity": "MEDIUM", "title": f"Domain registration expires in {days} days", "detail": ""})
+                    add([{"severity": "MEDIUM", "title": f"Domain registration expires in {days} days", "detail": ""}], "Registration")
             except ValueError:
                 pass
 
     if exists and args.email:
         selectors = list(email_security.COMMON_DKIM_SELECTORS)
         if args.dkim_selectors:
-            selectors = [s.strip() for s in args.dkim_selectors.split(",") if s.strip()] + selectors
-        with status("analysing SPF / DMARC / DKIM"):
+            selectors = [x.strip() for x in args.dkim_selectors.split(",") if x.strip()] + selectors
+        with Step(term, "Email security") as step:
             report = email_security.analyze(resolver, domain, selectors)
-        result["email"] = report.to_dict()
-        findings.extend(finding_dicts(report.findings))
-        if show:
-            term.email(result["email"])
+            result["email"] = report.to_dict()
+            step.summary = f"DMARC {report.dmarc_tags.get('p', 'missing')}, SPF {'present' if report.spf else 'missing'}"
+        add(report.findings, "Mail")
 
     if exists and (args.records is not None or args.email):
-        with status("deriving infrastructure intel"):
+        with Step(term, "Services intel") as step:
             result["intel"] = intel.build(resolver, domain, result)
-        findings.extend(intel.findings(result["intel"], domain))
-        if show:
-            term.intel(result["intel"])
+            step.summary = f"{len(result['intel']['services'])} services, {len(result['intel']['emails'])} emails"
+        add(intel.findings(result["intel"], domain), "DNS")
 
     if exists and args.srv:
-        with status("checking SRV records and well-known names"):
+        with Step(term, "SRV & well-known names") as step:
             result["srv"] = wellknown.discover(resolver, domain, threads=min(args.threads, 16))
-        findings.extend(wellknown.findings(result["srv"]))
-        if show:
-            term.srv(result["srv"])
+            step.summary = f"{len(result['srv']['srv'])} SRV, {len(result['srv']['hosts'])} hosts"
+        add(wellknown.findings(result["srv"]), "DNS")
 
     if exists and args.cloud:
-        projects = firebase_projects(resolver, domain, result)
-        with status("checking Microsoft 365 / Entra and SaaS tenants"):
-            result["cloud"] = cloud.discover(resolver, domain, projects, timeout=min(args.http_timeout, 10.0))
-        findings.extend(cloud.findings(result["cloud"]))
-        if show:
-            term.cloud(result["cloud"])
+        with Step(term, "Cloud tenants & SaaS") as step:
+            result["cloud"] = cloud.discover(resolver, domain, firebase_projects(resolver, domain, result),
+                                             timeout=min(args.http_timeout, 10.0))
+            step.summary = f"Entra {result['cloud']['microsoft'].get('namespace', '?')}, {len(result['cloud']['saas'])} SaaS"
+        add(cloud.findings(result["cloud"]), "Cloud")
 
     if exists and args.propagation:
-        with status("querying public resolvers"):
+        with Step(term, "Propagation") as step:
             result["propagation"] = propagation.check(domain, timeout=max(3.0, min(args.timeout, 5.0)))
-        findings.extend(propagation.findings(result["propagation"]))
-        if show:
-            term.propagation(result["propagation"])
+            step.summary = f"{result['propagation']['responding']} resolvers, {len(result['propagation']['outliers'])} differences"
+        add(propagation.findings(result["propagation"]), "DNS")
 
     axfr: list = []
     if exists and args.zone_transfer:
-        with status("attempting zone transfers"):
+        with Step(term, "Zone transfer") as step:
             axfr = zone_transfer.check_zone_transfer(resolver, domain, args.nameserver or None,
                                                      timeout=max(args.timeout, 10), all_ips=args.verbose)
-        result["zone_transfer"] = [a.to_dict() for a in axfr]
-        for a in axfr:
-            if a.success:
-                findings.append({"severity": "HIGH", "title": f"Zone transfer allowed on {a.nameserver} ({a.ip})",
-                                 "detail": f"{len(a.records)} records disclosed"})
-        if show:
-            term.zone_transfer(result["zone_transfer"])
+            result["zone_transfer"] = [a.to_dict() for a in axfr]
+            leaked_count = sum(1 for a in axfr if a.success)
+            step.summary = f"ALLOWED on {leaked_count} server(s)" if leaked_count else "refused everywhere"
+        add([{"severity": "HIGH", "title": f"Zone transfer allowed on {a.nameserver} ({a.ip})",
+              "detail": f"{len(a.records)} records disclosed"} for a in axfr if a.success], "DNS")
 
     if exists and args.zone_walk:
-        with status("walking the NSEC chain"):
-            result["zone_walk"] = zone_walk.walk(resolver, domain, max_names=args.walk_limit, timeout=args.timeout,
-                                                 threads=args.threads)
-        findings.extend(zone_walk.findings(result["zone_walk"]))
-        if show:
-            term.zone_walk(result["zone_walk"])
+        with Step(term, "NSEC zone walking") as step:
+            result["zone_walk"] = zone_walk.walk(resolver, domain, max_names=args.walk_limit, timeout=args.timeout, threads=args.threads)
+            step.summary = f"{len(result['zone_walk']['names'])} names" if result["zone_walk"]["names"] else result["zone_walk"]["mode"]
+        add(zone_walk.findings(result["zone_walk"]), "DNS")
 
     discovered_cnames: dict[str, str] = zone_transfer.leaked_hosts(axfr, domain) if axfr else {}
     if exists and args.subdomain:
-        with status("querying passive sources"):
+        with Step(term, "Passive subdomains") as step:
             sub_report = subdomains.enumerate_passive(domain, timeout=args.http_timeout)
-        leaked = zone_transfer.leaked_names(axfr, domain) if axfr else set()
-        if leaked:
-            sub_report.add("axfr", leaked)
-        walked = {n for n in (result.get("zone_walk") or {}).get("names", {}) if not n.split(".")[0].startswith("_")}
-        if walked:
-            sub_report.add("nsec", walked)
+            leaked = zone_transfer.leaked_names(axfr, domain) if axfr else set()
+            if leaked:
+                sub_report.add("axfr", leaked)
+            walked = {n for n in (result.get("zone_walk") or {}).get("names", {}) if not n.split(".")[0].startswith("_")}
+            if walked:
+                sub_report.add("nsec", walked)
+            step.summary = f"{len(sub_report.subdomains)} names from {sum(1 for v in sub_report.per_source.values() if v)} sources"
         if args.resolve:
-            with status(f"resolving {len(sub_report.subdomains)} hosts"):
+            with Step(term, "Resolution") as step:
                 wildcard_ips = bruteforce.detect_wildcard(resolver, domain)
-                sub_report.resolved = subdomains.resolve_all(resolver, sub_report.subdomains, threads=args.threads,
-                                                             wildcard_ips=wildcard_ips)
+                sub_report.resolved = subdomains.resolve_all(resolver, sub_report.subdomains, threads=args.threads, wildcard_ips=wildcard_ips)
+                step.summary = f"{sum(1 for i in sub_report.resolved.values() if not i.get('wildcard'))} live"
             discovered_cnames.update({h: i["cname"] for h, i in sub_report.resolved.items() if "cname" in i})
-            for host, info in sub_report.resolved.items():
-                if info.get("dangling"):
-                    findings.append({"severity": "HIGH", "title": f"Dangling CNAME: {host} -> {info['cname']}",
-                                     "detail": "Target does not resolve; verify whether the resource can be claimed."})
+            add([{"severity": "HIGH", "title": f"Dangling CNAME: {h} -> {i['cname']}",
+                  "detail": "Target does not resolve; verify whether the resource can be claimed."}
+                 for h, i in sub_report.resolved.items() if i.get("dangling")], "Subdomains")
         result["subdomains"] = sub_report.to_dict()
-        if show:
-            term.subdomains(result["subdomains"])
+
+    if exists and args.urls:
+        with Step(term, "Archived URLs") as step:
+            rows = archive.fetch(domain, timeout=max(args.http_timeout, 30.0))
+            known = known_names(domain, result)
+            result["archive"] = archive.analyze(rows, domain, known) if rows is not None else {"error": "Wayback Machine unavailable", "urls": 0}
+            step.summary = result["archive"].get("error") or f"{result['archive']['urls']} URLs, {len(result['archive']['sensitive'])} sensitive"
+        add(archive.findings(result["archive"]), "Recon")
 
     if exists and args.bruteforce:
         try:
             words = bruteforce.load_wordlist(args.wordlist)
         except OSError as exc:
             words = []
-            if show:
+            if term:
                 term.error(f"cannot read wordlist: {exc}")
         if words:
-            spinner = status(f"brute forcing {len(words)} names")
-            with spinner as live:
-                def progress(done: int, total: int) -> None:
-                    if live is not None and hasattr(live, "update") and (done % 25 == 0 or done == total):
-                        live.update(f"[cyan]brute forcing {done}/{total}")
-                bf = bruteforce.bruteforce(resolver, domain, words, threads=args.threads, rate=args.rate, progress=progress)
-            seeds = known_names(domain, result) | set(bf.found)
-            if bruteforce.parent_zones(seeds, domain):
-                with status("brute forcing discovered sub-zones"):
+            with Step(term, "Brute force") as step:
+                bf = bruteforce.bruteforce(resolver, domain, words, threads=args.threads, rate=args.rate,
+                                           progress=lambda d, t: (d % 25 == 0 or d == t) and step.update(f"brute force {d}/{t}"))
+                seeds = known_names(domain, result) | set(bf.found)
+                if bruteforce.parent_zones(seeds, domain):
+                    step.update("brute forcing discovered sub-zones")
                     bruteforce.recursive_bruteforce(resolver, bf, seeds, threads=args.threads, rate=args.rate)
-            result["bruteforce"] = bf.to_dict()
+                result["bruteforce"] = bf.to_dict()
+                step.summary = f"{len(bf.found) + len(bf.recursive)} found / {bf.tried} tried"
             discovered_cnames.update({h: i["cname"] for h, i in {**bf.found, **bf.recursive}.items() if "cname" in i})
-            if show:
-                term.bruteforce(result["bruteforce"])
 
     if exists and args.permutations:
         seeds = known_names(domain, result)
         if not seeds:
-            if show:
+            if term:
                 term.warn("-P needs known names: combine it with -sd, -b, -zt or -zw")
         else:
-            with status(f"permuting {len(seeds)} known names") as live:
-                def perm_progress(done: int, total: int) -> None:
-                    if live is not None and hasattr(live, "update") and (done % 50 == 0 or done == total):
-                        live.update(f"[cyan]resolving permutations {done}/{total}")
-                result["permutations"] = permutations.run(resolver, domain, seeds, threads=args.threads, rate=args.rate,
-                                                          limit=args.perm_limit, progress=perm_progress)
-            perm = result["permutations"]
+            with Step(term, "Permutations") as step:
+                perm = permutations.run(resolver, domain, seeds, threads=args.threads, rate=args.rate, limit=args.perm_limit,
+                                        progress=lambda d, t: (d % 50 == 0 or d == t) and step.update(f"permutations {d}/{t}"))
+                result["permutations"] = perm
+                step.summary = f"{len(perm['found'])} found / {perm['tried']} tried"
             discovered_cnames.update({h: i["cname"] for h, i in perm["found"].items() if "cname" in i})
             if perm["found"]:
-                findings.append({"severity": "INFO", "title": f"{len(perm['found'])} hidden host(s) found by permutations",
-                                 "detail": ", ".join(list(perm["found"])[:8])})
-            if show:
-                term.permutations(perm)
+                add([{"severity": "INFO", "title": f"{len(perm['found'])} hidden host(s) found by permutations",
+                      "detail": ", ".join(list(perm["found"])[:8])}], "Subdomains")
 
+    host_ips: dict[str, list[str]] = {}
+    host_cnames: dict[str, list[str]] = {}
     if exists and (args.ip_intel or args.http or args.netblocks):
         host_ips, host_cnames = collect_hosts(resolver, domain, result)
     if exists and args.ip_intel:
@@ -403,52 +429,79 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         for host, ips in host_ips.items():
             for ip in ips:
                 ip_hosts.setdefault(ip, set()).add(host)
-        with status(f"enriching {len(ip_hosts)} IPs (ASN, Shodan InternetDB)"):
+        with Step(term, "IP intelligence") as step:
             result["ips"] = ipintel.enrich(ip_hosts, host_cnames, use_internetdb=not args.no_internetdb,
                                            threads=min(args.threads, 10), http_timeout=args.http_timeout,
                                            primary_hosts={domain, f"www.{domain}"})
-        findings.extend(ipintel.findings(result["ips"]))
-        if show:
-            term.ipintel(result["ips"])
+            step.summary = f"{len(result['ips']['ips'])} IPs in {len(result['ips']['asns'])} networks"
+        add(ipintel.findings(result["ips"]), "Infrastructure")
 
     if exists and args.netblocks:
         rows = (result.get("ips") or {}).get("ips")
-        if rows is None:
-            ip_map: dict[str, set[str]] = {}
-            for host, ips in host_ips.items():
-                for ip in ips:
-                    ip_map.setdefault(ip, set()).add(host)
-            with status("looking up ASNs"):
+        with Step(term, "Netblocks & PTR sweep") as step:
+            if rows is None:
+                ip_map: dict[str, set[str]] = {}
+                for host, ips in host_ips.items():
+                    for ip in ips:
+                        ip_map.setdefault(ip, set()).add(host)
                 rows = ipintel.enrich(ip_map, host_cnames, use_internetdb=False, threads=min(args.threads, 10))["ips"]
-        with status("finding the organisation's netblocks and sweeping PTR records"):
             result["netblocks"] = netblocks.run(resolver, domain, cloud.brand_candidates(domain), rows,
                                                 limit=args.ptr_limit, threads=args.threads, timeout=args.http_timeout)
-        findings.extend(netblocks.findings(result["netblocks"]))
-        if show:
-            term.netblocks(result["netblocks"])
+            step.summary = f"{len(result['netblocks']['ranges'])} ranges, {len(result['netblocks'].get('ptr', {}))} PTR"
+        add(netblocks.findings(result["netblocks"]), "Infrastructure")
 
     if exists and args.http:
         # Never probe names pointing at loopback/private space: a hostile zone could aim the scanner at your own network.
         routable = {h for h, ips in host_ips.items() if all(ipaddress.ip_address(ip).is_global for ip in ips)}
-        skipped_private = sorted(set(host_ips) - routable)
         order = sorted(routable, key=lambda h: (h != domain, h != f"www.{domain}", h))
-        with status(f"probing {min(len(order), args.http_limit)} web hosts"):
-            result["http"] = http_probe.probe_all(order, domain, threads=args.threads,
-                                                  timeout=min(args.http_timeout, 10.0), limit=args.http_limit)
-        result["http"]["skipped_private"] = skipped_private
-        findings.extend(http_probe.findings(result["http"]))
-        findings.extend(web_extras.findings(result["http"].get("extras") or {}, domain))
-        if show:
-            term.http(result["http"])
+        with Step(term, "Web services") as step:
+            result["http"] = http_probe.probe_all(order, domain, threads=args.threads, timeout=min(args.http_timeout, 10.0),
+                                                  limit=args.http_limit)
+            result["http"]["skipped_private"] = sorted(set(host_ips) - routable)
+            step.summary = f"{result['http']['alive']}/{result['http']['probed']} answered"
+        add(http_probe.findings(result["http"]), "Web")
+        add(web_extras.findings(result["http"].get("extras") or {}, domain), "Web")
+        if args.js:
+            with Step(term, "JavaScript analysis") as step:
+                result["js"] = js_analysis.analyze(result["http"], domain, threads=min(args.threads, 10),
+                                                   timeout=min(args.http_timeout, 10.0))
+                step.summary = (f"{result['js']['analysed']} files, {len(result['js']['endpoints'])} endpoints, "
+                                f"{len(result['js']['secrets'])} secrets")
+            add(js_analysis.findings(result["js"], set(host_ips) | known_names(domain, result)), "Web")
+        for row in result["http"].get("hosts", []):
+            row.pop("inline_js", None)
+
+    if exists and args.buckets:
+        extra = sorted(set((result.get("js") or {}).get("buckets", [])) | set(firebase_projects(resolver, domain, result)))
+        with Step(term, "Cloud buckets") as step:
+            result["buckets"] = buckets.scan(resolver, cloud.brand_candidates(domain), extra, threads=args.threads,
+                                             timeout=min(args.http_timeout, 10.0))
+            step.summary = f"{len(result['buckets']['found'])} found / {result['buckets']['tested']} names"
+        add(buckets.findings(result["buckets"]), "Cloud")
+
+    if exists and args.related:
+        with Step(term, "Related domains") as step:
+            result["related"] = related.find(resolver, domain, cloud.brand_candidates(domain), result,
+                                             timeout=max(args.http_timeout, 30.0))
+            step.summary = f"{sum(1 for r in result['related']['domains'] if r['evidence'])} likely, {len(result['related']['domains'])} registered"
+        add(related.findings(result["related"]), "Recon")
 
     if exists and args.checks:
-        with status("checking DNS posture"):
+        with Step(term, "DNS posture & takeovers") as step:
             chk = checks.run_checks(resolver, domain, timeout=args.timeout, extra_cnames=discovered_cnames,
                                     verify_takeovers=not args.no_verify_takeover)
-        result["checks"] = chk.to_dict()
-        findings.extend(finding_dicts(chk.findings))
-        if show:
-            term.checks(result["checks"])
+            result["checks"] = chk.to_dict()
+            step.update("auditing delegations")
+            result["delegations"] = delegations.audit(resolver, domain, known_names(domain, result) | set(host_ips),
+                                                      timeout=min(args.timeout, 4.0), threads=min(args.threads, 10))
+            step.update("checking referenced domains")
+            result["expired"] = expired.check(resolver, domain, result, timeout=min(args.http_timeout, 10.0))
+            broken = sum(1 for d in result["delegations"]["delegations"] if not d["healthy"])
+            available = sum(1 for d in result["expired"]["domains"] if d["state"] != "registered")
+            step.summary = f"{len(result['delegations']['delegations'])} delegations ({broken} broken), {available} unregistered references"
+        add(chk.findings, "DNS")
+        add(delegations.findings(result["delegations"]), "DNS")
+        add(expired.findings(result["expired"]), "Takeover")
 
     unique: dict[str, dict[str, str]] = {}
     for finding in findings:  # the same issue can be reported by several modules
@@ -463,17 +516,17 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             result["diff"] = {"previous_scan": None, "changes": {}, "compared": []}
         else:
             result["diff"] = history.diff(previous[1], result)
-            result["findings"] = sorted(result["findings"] + history.findings(result["diff"]),
+            result["findings"] = sorted(result["findings"] + [{**f, "module": "Changes"} for f in history.findings(result["diff"])],
                                         key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
-        if show:
-            term.diff(result["diff"])
+    result["assets"] = assets.build(domain, result)
+    result["overview"] = assets.overview(domain, result)
     result["stats"] = compute_stats(result)
     result["finished"] = datetime.now(timezone.utc).isoformat()
-    if show:
-        term.summary(result)
+    if term:
+        term.report(result)
     if args.save or args.diff:
         saved = history.save(state_dir, result)
-        if show:
+        if term:
             term.console.print(f"[dim]scan saved to {saved}[/]")
     return result
 
