@@ -79,7 +79,7 @@ def fetch(session: requests.Session, url: str, timeout: float) -> str | None:
 
 def analyze(http_data: dict[str, Any], domain: str, threads: int = 10, timeout: float = 10.0, limit: int = 150) -> dict[str, Any]:
     session = requests.Session()
-    session.headers["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36 DNSpector/2.4"
+    session.headers["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36 DNSpector/2.5"
     sources: dict[str, str] = {}  # script URL -> page host that loads it
     texts: list[tuple[str, str]] = []
     for row in http_data.get("hosts", []):

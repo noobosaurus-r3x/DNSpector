@@ -88,18 +88,29 @@ def parse_security_txt(text: str) -> dict[str, Any]:
     return info
 
 
+MAX_ROBOTS = 100_000
+
+
 def parse_robots(text: str) -> dict[str, Any]:
-    disallow, sitemaps = [], []
+    """Directives plus the raw file (capped), so the report can show exactly what the site publishes."""
+    disallow, allow, sitemaps, agents = [], [], [], []
     for line in text.splitlines():
-        key, _, value = line.partition(":")
+        key, _, value = line.split("#", 1)[0].partition(":")
         key, value = key.strip().lower(), value.strip()
         if key == "disallow" and value:
             disallow.append(value)
+        elif key == "allow" and value:
+            allow.append(value)
         elif key == "sitemap" and value:
             sitemaps.append(value)
+        elif key == "user-agent" and value:
+            agents.append(value)
     unique = list(dict.fromkeys(disallow))
-    return {"disallow": unique[:200], "disallow_count": len(unique), "sitemaps": sitemaps[:20],
-            "interesting": [p for p in unique if INTERESTING_PATHS.search(p)][:40]}
+    raw = text.replace("\r\n", "\n").strip()
+    return {"disallow": unique[:500], "disallow_count": len(unique), "allow": list(dict.fromkeys(allow))[:200],
+            "sitemaps": sitemaps[:20], "user_agents": list(dict.fromkeys(agents))[:50],
+            "interesting": [p for p in unique if INTERESTING_PATHS.search(p)][:60],
+            "lines": raw.count("\n") + 1 if raw else 0, "raw": raw[:MAX_ROBOTS], "truncated": len(raw) > MAX_ROBOTS}
 
 
 def parse_sitemap(xml: str, domain: str) -> dict[str, Any]:
@@ -127,10 +138,11 @@ def collect_origin(origin: str, icon_url: str | None, domain: str, session: requ
                 break
     robots = _get(session, urljoin(origin, "/robots.txt"), timeout)
     sitemap_urls = [urljoin(origin, "/sitemap.xml")]
-    if robots and robots[0] == 200 and "text/html" not in robots[1]:
+    if robots and robots[0] == 200:
         text = robots[2].decode(errors="replace")
-        if re.search(r"^\s*(user-agent|disallow|allow|sitemap)\s*:", text, re.I | re.M):
-            out["robots"] = parse_robots(text)
+        looks_html = re.search(r"<(html|body|head|!doctype)", text[:2000], re.I)
+        if not looks_html and re.search(r"^\s*(user-agent|disallow|allow|sitemap)\s*:", text, re.I | re.M):
+            out["robots"] = {"url": urljoin(origin, "/robots.txt"), **parse_robots(text)}
             sitemap_urls = [u for u in out["robots"]["sitemaps"] if urlsplit(u).hostname == urlsplit(origin).hostname][:2] or sitemap_urls
     for url in sitemap_urls:
         got = _get(session, url, timeout)

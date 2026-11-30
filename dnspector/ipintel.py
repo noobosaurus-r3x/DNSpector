@@ -1,10 +1,11 @@
-"""IP enrichment: ASN / org / country via Team Cymru (DNS), CDN vs origin, Shodan InternetDB (passive)."""
+"""IP enrichment: ASN / org / country via Team Cymru (RIPEstat as fallback), CDN vs origin, Shodan InternetDB (passive)."""
 
 from __future__ import annotations
 
 import ipaddress
 import re
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -15,7 +16,7 @@ import requests
 
 from dnspector.resolver import query, system_resolver, txt_strings
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.4; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.5; +https://github.com/noobosaurus-r3x/DNSpector)"
 
 # ASN -> network type. "cdn" = reverse proxy hiding the origin; "cloud" = hosting that is often the origin.
 CDN_ASNS = {
@@ -43,6 +44,44 @@ def _cymru_origin_name(ip: str) -> str:
         return ".".join(reversed(ip.split("."))) + ".origin.asn.cymru.com"
     nibbles = addr.exploded.replace(":", "")
     return ".".join(reversed(nibbles)) + ".origin6.asn.cymru.com"
+
+
+def cymru_bulk_bounded(ips: list[str], deadline: float = 12.0) -> dict[str, dict[str, Any]]:
+    """Run the bulk whois in a daemon thread: if port 43 or the resolver hangs, give up after ``deadline`` seconds."""
+    box: dict[str, dict[str, Any]] = {}
+
+    def run() -> None:
+        box.update(cymru_bulk(ips, timeout=8.0, attempts=2))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(deadline)
+    return dict(box) if not worker.is_alive() else {}
+
+
+RIPESTAT = "https://stat.ripe.net/data/{call}/data.json"
+
+
+def ripestat_lookup(session: requests.Session, ip: str, timeout: float = 8.0) -> dict[str, Any] | None:
+    """ASN, holder, prefix and registry country over HTTPS. None when RIPEstat is unreachable, {} when unrouted."""
+    params = {"resource": ip, "sourceapp": "dnspector"}
+    try:
+        overview = session.get(RIPESTAT.format(call="prefix-overview"), params=params, timeout=timeout).json().get("data", {})
+    except (requests.RequestException, ValueError):
+        return None
+    asns = overview.get("asns") or []
+    if not asns:
+        return {}
+    info: dict[str, Any] = {"asn": int(asns[0]["asn"]), "org": asns[0].get("holder", ""), "prefix": overview.get("resource", ""),
+                            "asn_source": "ripestat"}
+    try:
+        geo = session.get(RIPESTAT.format(call="rir-geo"), params=params, timeout=timeout).json().get("data", {})
+        located = geo.get("located_resources") or []
+        if located and located[0].get("location"):
+            info["country"] = located[0]["location"]
+    except (requests.RequestException, ValueError):
+        pass
+    return info
 
 
 def cymru_bulk(ips: list[str], timeout: float = 15.0, attempts: int = 3) -> dict[str, dict[str, Any]]:
@@ -75,7 +114,7 @@ def cymru_bulk(ips: list[str], timeout: float = 15.0, attempts: int = 3) -> dict
         if len(fields) < 7 or not fields[0].isdigit():
             continue
         out[fields[1]] = {"asn": int(fields[0]), "prefix": fields[2], "country": fields[3],
-                          "registry": fields[4], "org": fields[6]}
+                          "registry": fields[4], "org": fields[6], "asn_source": "cymru"}
     return out
 
 
@@ -171,7 +210,14 @@ def enrich(ip_hosts: dict[str, set[str]], host_cnames: dict[str, list[str]] | No
     ips = sorted(ip_hosts, key=lambda ip: (ipaddress.ip_address(ip).version, ipaddress.ip_address(ip)))
 
     public = [ip for ip in ips if ipaddress.ip_address(ip).is_global]
-    bulk = cymru_bulk(public)
+    bulk = cymru_bulk_bounded(public)
+    # RIPEstat (HTTPS) fills whatever Cymru did not answer, e.g. when port 43 is blocked or rate limited.
+    missing = [ip for ip in public if ip not in bulk]
+    ripe: dict[str, dict[str, Any] | None] = {}
+    if missing:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ripe = dict(zip(missing, pool.map(lambda ip: ripestat_lookup(session, ip, min(http_timeout, 8.0)), missing)))
+    ripestat_down = bool(missing) and all(v is None for v in ripe.values())
 
     def one(ip: str) -> dict[str, Any]:
         addr = ipaddress.ip_address(ip)
@@ -179,8 +225,14 @@ def enrich(ip_hosts: dict[str, set[str]], host_cnames: dict[str, list[str]] | No
         if not addr.is_global:
             row.update({"type": "private", "provider": "private/reserved range"})
             return row
-        # DNS fallback only when the bulk whois failed entirely: an IP missing from a good answer is unrouted (e.g. dead:beaf::).
-        row.update(bulk.get(ip) or (asn_lookup(resolver, ip, cache) if not bulk else {}))
+        # Cymru bulk first, then RIPEstat; the slow DNS interface of Cymru only when both are unreachable.
+        known = bulk.get(ip) or ripe.get(ip)
+        if known:
+            row.update(known)
+        elif not bulk and ripestat_down:
+            dns_info = asn_lookup(resolver, ip, cache)
+            if dns_info:
+                row.update({**dns_info, "asn_source": "cymru-dns"})
         cnames = [c for h in row["hosts"] for c in host_cnames.get(h, [])]
         row["type"], row["provider"] = classify(row.get("asn"), row.get("org", ""), cnames)
         row["ptr"] = ptr(resolver, ip)

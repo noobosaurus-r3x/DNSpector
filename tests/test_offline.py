@@ -64,6 +64,16 @@ class HostnameExtraction(unittest.TestCase):
         self.assertEqual(subdomains.extract_hostnames(text, "example.com"),
                          {"www.example.com", "dev.example.com", "foo.example.com"})
 
+    def test_hackertarget_quota_is_an_error_not_an_empty_result(self):
+        def fake_get(text):
+            return lambda session, url, timeout, **kw: mock.Mock(text=text)
+
+        with mock.patch.object(subdomains, "_get", fake_get("API count exceeded - Increase Quota with Membership")):
+            with self.assertRaises(ValueError):
+                subdomains.src_hackertarget("example.com", None, 5)
+        with mock.patch.object(subdomains, "_get", fake_get("a.example.com,192.0.2.1\nb.example.com,192.0.2.2")):
+            self.assertEqual(subdomains.src_hackertarget("example.com", None, 5), {"a.example.com", "b.example.com"})
+
     def test_apex_is_not_a_subdomain(self):
         self.assertEqual(subdomains.extract_hostnames("example.com", "example.com"), set())
 
@@ -314,12 +324,49 @@ class IpIntel(unittest.TestCase):
         rows = {"104.16.0.1": {"example.com"}, "51.15.0.1": {"admin.example.com"}, "51.15.0.2": {"mail.example.com"}}
         bulk = {"104.16.0.1": {"asn": 13335, "org": "CLOUDFLARENET"}, "51.15.0.1": {"asn": 12876, "org": "SCALEWAY"},
                 "51.15.0.2": {"asn": 12876, "org": "SCALEWAY"}}
-        with mock.patch.object(ipintel, "cymru_bulk", lambda ips: bulk), mock.patch.object(ipintel, "ptr", lambda r, ip: ""):
+        with mock.patch.object(ipintel, "cymru_bulk_bounded", lambda ips: bulk), mock.patch.object(ipintel, "ptr", lambda r, ip: ""):
             data = ipintel.enrich(rows, use_internetdb=False, primary_hosts={"example.com"})
             self.assertEqual(data["origin_candidates"], ["51.15.0.1"])  # mail host excluded
             data = ipintel.enrich({"51.15.0.1": {"example.com"}, "104.16.0.1": {"cdn.example.com"}, "51.15.0.3": {"x.example.com"}},
                                   use_internetdb=False, primary_hosts={"example.com"})
             self.assertEqual(data["origin_candidates"], [])
+
+    def test_ripestat_fills_what_cymru_misses_and_dns_is_last_resort(self):
+        ripe_calls, dns_calls = [], []
+
+        def fake_ripe(session, ip, timeout):
+            ripe_calls.append(ip)
+            return {"asn": 14061, "org": "DIGITALOCEAN-ASN", "prefix": "167.172.4.0/22", "country": "US", "asn_source": "ripestat"}
+
+        def fake_dns(resolver, ip, cache):
+            dns_calls.append(ip)
+            return {"asn": 1}
+
+        ips = {"104.16.0.1": {"a.example.com"}, "167.172.5.31": {"b.example.com"}}
+        bulk = {"104.16.0.1": {"asn": 13335, "org": "CLOUDFLARENET", "asn_source": "cymru"}}
+        with mock.patch.object(ipintel, "cymru_bulk_bounded", lambda ips: bulk), mock.patch.object(ipintel, "ripestat_lookup", fake_ripe), \
+             mock.patch.object(ipintel, "asn_lookup", fake_dns), mock.patch.object(ipintel, "ptr", lambda r, ip: ""):
+            rows = {r["ip"]: r for r in ipintel.enrich(ips, use_internetdb=False)["ips"]}
+        self.assertEqual(ripe_calls, ["167.172.5.31"])  # only the IP Cymru did not answer
+        self.assertEqual((rows["104.16.0.1"]["asn_source"], rows["167.172.5.31"]["asn_source"]), ("cymru", "ripestat"))
+        self.assertEqual(dns_calls, [])
+
+        with mock.patch.object(ipintel, "cymru_bulk_bounded", lambda ips: {}), mock.patch.object(ipintel, "ripestat_lookup", lambda s, ip, t: None), \
+             mock.patch.object(ipintel, "asn_lookup", fake_dns), mock.patch.object(ipintel, "ptr", lambda r, ip: ""):
+            rows = {r["ip"]: r for r in ipintel.enrich(ips, use_internetdb=False)["ips"]}
+        self.assertEqual(rows["104.16.0.1"]["asn_source"], "cymru-dns")  # both services down: DNS fallback
+
+    def test_cymru_bulk_gives_up_at_the_deadline(self):
+        import time
+
+        def hanging(ips, timeout, attempts):
+            time.sleep(5)
+            return {"1.2.3.4": {"asn": 1}}
+
+        with mock.patch.object(ipintel, "cymru_bulk", hanging):
+            start = time.monotonic()
+            self.assertEqual(ipintel.cymru_bulk_bounded(["1.2.3.4"], deadline=0.3), {})
+            self.assertLess(time.monotonic() - start, 2)
 
     def test_cymru_names(self):
         self.assertEqual(ipintel._cymru_origin_name("1.2.3.4"), "4.3.2.1.origin.asn.cymru.com")
@@ -495,6 +542,16 @@ class WebExtras(unittest.TestCase):
         self.assertEqual(info["contact"], ["mailto:security@example.com"])
         self.assertEqual(info["bug_bounty"], ["hackerone.com"])
         self.assertTrue(info["expired"])
+
+    def test_robots_content_is_kept_and_rendered(self):
+        robots = web_extras.parse_robots("User-agent: *\r\n# internal\r\nDisallow: /admin/\r\nAllow: /admin/help\r\n")
+        self.assertEqual((robots["allow"], robots["lines"]), (["/admin/help"], 4))
+        self.assertIn("Disallow: /admin/", robots["raw"])
+        origins = [{"origin": "https://example.com", "robots": robots}, {"origin": "https://www.example.com", "robots": robots}]
+        page = html_report._robots_files(origins)
+        self.assertEqual(page.count("<pre"), 1)  # identical files are shown once
+        self.assertIn('<span class="warn">Disallow: /admin/</span>', page)
+        self.assertIn("https://www.example.com", page)
 
     def test_robots_and_sitemap(self):
         robots = web_extras.parse_robots("User-agent: *\nDisallow: /admin/\nDisallow: /blog\nDisallow: /admin/\nSitemap: https://example.com/s.xml")

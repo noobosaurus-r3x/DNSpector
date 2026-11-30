@@ -14,7 +14,7 @@ import requests
 
 from dnspector.resolver import query
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.4; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.5; +https://github.com/noobosaurus-r3x/DNSpector)"
 HTTP_TIMEOUT = 20
 
 Source = Callable[[str, requests.Session, float], set[str]]
@@ -63,9 +63,14 @@ def src_crtsh(domain: str, session: requests.Session, timeout: float) -> set[str
 
 def src_hackertarget(domain: str, session: requests.Session, timeout: float) -> set[str]:
     response = _get(session, f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout)
-    if "error" in response.text.lower() and "," not in response.text:
-        return set()
-    return extract_hostnames(response.text, domain)
+    text = response.text.strip()
+    if "API count exceeded" in text:
+        raise ValueError("daily free quota exceeded (resets every 24 hours)")
+    if text and "," not in text:  # any other plain-text answer is an error message, not an empty result
+        if "no records found" in text.lower():
+            return set()
+        raise ValueError(text[:100])
+    return extract_hostnames(text, domain)
 
 
 def src_alienvault(domain: str, session: requests.Session, timeout: float) -> set[str]:

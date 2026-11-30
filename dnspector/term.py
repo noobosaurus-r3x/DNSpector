@@ -209,7 +209,10 @@ class Terminal:
             address = escape(_short(", ".join(r["ips"][:2]) + (f" +{len(r['ips']) - 2}" if len(r["ips"]) > 2 else ""), 34))
             if r.get("cname"):
                 address += f"\n[dim]→ {escape(_short(r['cname'], 34))}[/]"
-            table.add_row(r["host"], address, network, status, title, tls_cell, flags)
+            host_cell = r["host"] + (f"\n[dim]{escape(', '.join(r['sources']))}[/]" if self.verbose and r.get("sources") else "")
+            if self.verbose and tls.get("issuer"):
+                tls_cell += f"\n[dim]{escape(_short(tls['issuer'], 18))}[/]"
+            table.add_row(host_cell, address, network, status, title, tls_cell, flags)
         self.console.print(table)
         self.more(len(live[:limit]), len(live), "more hosts")
 
@@ -268,20 +271,28 @@ class Terminal:
     def intel(self, data: dict[str, Any]) -> None:
         services = data.get("services", [])
         self.section("Services seen in DNS", f"{len(services)} identified")
-        by_category: dict[str, list[str]] = {}
-        for svc in services:
-            by_category.setdefault(svc.get("category", "saas"), []).append(svc["service"])
-        self.kv([(cat, ", ".join(dict.fromkeys(names))) for cat, names in by_category.items()])
+        if self.verbose and services:
+            table = _table("Category", "Service", "Evidence")
+            for svc in services:
+                table.add_row(svc.get("category", "saas"), escape(svc["service"]), f"[dim]{escape(chr(10).join(svc['evidence']))}[/]")
+            self.console.print(table)
+        else:
+            by_category: dict[str, list[str]] = {}
+            for svc in services:
+                by_category.setdefault(svc.get("category", "saas"), []).append(svc["service"])
+            self.kv([(cat, ", ".join(dict.fromkeys(names))) for cat, names in by_category.items()])
         for svc in services:
             if svc.get("hint"):
                 self.line(f"[yellow]→[/] {escape(svc['service'])}: [dim]{escape(svc['hint'])}[/]")
         emails = data.get("emails", [])
         if emails:
-            self.kv([("emails", ", ".join(f"{e['email']} ({', '.join(e['sources'])})" for e in emails[:8]))])
+            self.kv([("emails", ", ".join(f"{e['email']} ({', '.join(e['sources'])})" for e in emails[: self.limit(8) or len(emails)]))])
         caa = data.get("caa", {})
-        self.kv([("CAA", ", ".join(caa.get("issue", [])) or "-" if caa.get("present") else Text("none (any CA may issue)", style="yellow"))])
+        caa_text = ("issue " + (", ".join(caa.get("issue", [])) or "-") + (f" · issuewild {', '.join(caa['issuewild'])}" if caa.get("issuewild") else "")
+                    + (f" · iodef {', '.join(caa['iodef'])}" if caa.get("iodef") else "")) if caa.get("present") else Text("none (any CA may issue)", style="yellow")
+        self.kv([("CAA", caa_text)])
         if self.verbose and data.get("unclassified_txt"):
-            self.kv([("other TXT", ", ".join(_short(t, 60) for t in data["unclassified_txt"]))])
+            self.kv([("other TXT", "\n".join(data["unclassified_txt"]))])
 
     def srv(self, data: dict[str, Any]) -> None:
         total = len(data.get("srv", [])) + len(data.get("txt", [])) + len(data.get("hosts", []))
@@ -304,25 +315,49 @@ class Terminal:
         self.section("Cloud tenants & SaaS", f"brand guess: {', '.join(data.get('brands', []))}")
         rows: list[tuple[str, Any]] = []
         if ms.get("namespace") in ("Managed", "Federated"):
-            rows.append(("Microsoft 365", f"{ms['namespace']} tenant {ms.get('tenant_id', '?')} ({ms.get('tenant_region') or '?'})"))
+            rows.append(("Microsoft 365", f"{ms['namespace']} tenant {ms.get('tenant_id', '?')} ({ms.get('tenant_region') or '?'})"
+                         + (f" · brand {ms['brand']}" if ms.get("brand") else "")))
             if ms.get("federation_url"):
                 rows.append(("Federation", Text(ms["federation_url"], style="yellow")))
         else:
             rows.append(("Microsoft 365", Text(ms.get("error") or "not in Entra ID", style="dim")))
-        if data.get("saas"):
-            rows.append(("SaaS (guessed)", ", ".join(f"{s['platform']}" for s in data["saas"])))
+        for item in data.get("saas", []):
+            check = f"{item['method']}" + (f", {item['unconfirmed']}" if item.get("unconfirmed") else "")
+            rows.append((item["platform"], f"{item['url']}  [dim]{escape(item['meaning'])} · {escape(check)} · guessed from the name[/]"))
         for fb in data.get("firebase", []):
             states = {**fb["database"], **fb["storage"]}
-            public = [k for k, v in states.items() if "PUBLIC" in v]
-            rows.append((f"Firebase {fb['project']}", Text("PUBLIC: " + ", ".join(public), style="bold red") if public
-                         else ", ".join(sorted(set(states.values())))))
+            if self.verbose:
+                for resource, state in states.items():
+                    rows.append((f"Firebase {fb['project']}", Text(f"{resource}: {state}", style="bold red" if "PUBLIC" in state else "")))
+            else:
+                public = [k for k, v in states.items() if "PUBLIC" in v]
+                rows.append((f"Firebase {fb['project']}", Text("PUBLIC: " + ", ".join(public), style="bold red") if public
+                             else ", ".join(sorted(set(states.values())))))
         self.kv(rows)
 
     def propagation(self, data: dict[str, Any]) -> None:
         cons = data.get("consistency", {})
         agree = "  ".join(f"{t} {c['agree']}/{c['total']}" for t, c in cons.items())
         self.section("Propagation", f"{data['responding']}/{data['responding'] + data['failed']} resolvers · avg {data.get('avg_ms')} ms · {agree}")
-        for o in data.get("outliers", [])[: self.limit(6)]:
+        if self.verbose:
+            table = _table("Resolver", "CC", "ms", "A", "AAAA", "MX", "NS", "Status")
+            for row in data["resolvers"]:
+                cells = []
+                for rtype in ("A", "AAAA", "MX", "NS"):
+                    answer = row["answers"].get(rtype)
+                    if row["status"] != "OK" and not answer:
+                        cells.append("[dim]-[/]")
+                    elif answer == cons.get(rtype, {}).get("majority"):
+                        cells.append("[green]✓[/]")
+                    else:
+                        cells.append(f"[yellow]{escape(', '.join(answer or ['∅']))}[/]")
+                status = "[green]OK[/]" if row["status"] == "OK" else f"[red]{escape(row['status'])}[/]"
+                table.add_row(f"{row['resolver']} [dim]{row['ip']}[/]", row["country"], str(row["ms"]), *cells, status)
+            self.console.print(table)
+            for rtype, c in cons.items():
+                self.line(f"[dim]majority {rtype}:[/] {escape(', '.join(c['majority']) or '∅')}")
+            return
+        for o in data.get("outliers", [])[:6]:
             self.line(f"[yellow]≠[/] {escape(o['resolver'])} {o['type']}: {escape(_short(', '.join(o['answer']) or '∅', 70))}")
         failed = [f"{r['resolver']} ({r['status']})" for r in data["resolvers"] if r["status"] != "OK"]
         if failed:
@@ -334,11 +369,21 @@ class Terminal:
         for a in data:
             state = f"[bold red]ALLOWED[/] · {a.get('record_count', 0)} records" if a.get("success") else f"[green]refused[/] [dim]{escape(_short(a.get('error', ''), 50))}[/]"
             self.line(f"{escape(a.get('nameserver') or '-')} [dim]{a.get('ip') or ''}[/]  {state}")
-        if leaked:
-            names = sorted({line.split()[0].rstrip(".") for line in leaked[0].get("records", []) if line.split()})
-            shown = names[: self.limit(12)] if self.limit(12) else names
-            self.line(f"[dim]names:[/] {escape(', '.join(shown))}")
-            self.more(len(shown), len(names), "names")
+        if not leaked:
+            return
+        records = leaked[0].get("records", [])
+        if self.verbose:
+            table = _table("Name", "TTL", "Type", "Value")
+            for line in records:
+                parts = line.split(None, 4)
+                if len(parts) == 5:
+                    table.add_row(parts[0], f"[dim]{parts[1]}[/]", parts[3], escape(parts[4]))
+            self.console.print(table)
+            return
+        names = sorted({line.split()[0].rstrip(".") for line in records if line.split()})
+        shown = names[:12]
+        self.line(f"[dim]names:[/] {escape(', '.join(shown))}")
+        self.more(len(shown), len(names), "names (records listed with -v)")
 
     def zone_walk(self, data: dict[str, Any]) -> None:
         names = data.get("names", {})
@@ -348,10 +393,16 @@ class Terminal:
                 self.line(f"[dim]{escape(data.get('note') or data.get('error') or '')}[/]")
             return
         self.section("NSEC zone walking", f"{len(names)} names · {'complete' if data.get('complete') else 'partial'}")
+        if self.verbose:
+            resolved = data.get("resolved", {})
+            table = _table("Name", "Types", "Address")
+            for name, types in names.items():
+                table.add_row(name, escape(" ".join(t for t in types if t not in ("NSEC", "RRSIG"))), f"[dim]{escape(', '.join(resolved.get(name, [])))}[/]")
+            self.console.print(table)
+            return
         listed = list(names)
-        shown = listed[: self.limit(15)] if self.limit(15) else listed
-        self.line(escape(", ".join(shown)))
-        self.more(len(shown), len(listed), "names")
+        self.line(escape(", ".join(listed[:15])))
+        self.more(min(len(listed), 15), len(listed), "names (types and addresses with -v)")
 
     def delegations(self, data: dict[str, Any]) -> None:
         items = data.get("delegations", [])
@@ -417,13 +468,25 @@ class Terminal:
         for a in data.get("asns", [])[: self.limit(10)]:
             table.add_row(a["asn"], escape(_short(a.get("org", ""), 48)), styled(a["type"], TYPE_STYLE.get(a["type"])), str(a["ips"]), str(a["hosts"]))
         self.console.print(table)
-        exposed = [r for r in rows if (r.get("internetdb") or {}).get("vulns") or set((r.get("internetdb") or {}).get("ports", [])) - {80, 443, 2052, 2053, 2082, 2083, 2086, 2087, 2095, 2096, 8080, 8443, 8880}]
-        for r in exposed[: self.limit(8)]:
-            idb = r["internetdb"]
-            vulns = f" [red]{len(idb['vulns'])} CVE[/]" if idb.get("vulns") else ""
-            self.line(f"{r['ip']}  [dim]ports[/] {', '.join(map(str, idb.get('ports', [])[:12]))}{vulns}  [dim]{escape(', '.join(r['hosts'][:2]))}[/]")
+        if self.verbose:
+            detail = _table("IP", "ASN", "CC", "Provider", "Ports (Shodan)", "PTR", "Hosts")
+            for r in rows:
+                idb = r.get("internetdb") or {}
+                vulns = f" [red]{len(idb['vulns'])} CVE: {escape(', '.join(idb['vulns'][:5]))}[/]" if idb.get("vulns") else ""
+                detail.add_row(r["ip"], f"AS{r['asn']}" if r.get("asn") else "-", r.get("country", "") or "-",
+                               styled(escape(r.get("provider") or r["type"]), TYPE_STYLE.get(r["type"])),
+                               escape(", ".join(map(str, idb.get("ports", [])))) + vulns, f"[dim]{escape(r.get('ptr', ''))}[/]",
+                               escape(", ".join(r["hosts"])))
+            self.console.print(detail)
+        else:
+            common = {80, 443, 2052, 2053, 2082, 2083, 2086, 2087, 2095, 2096, 8080, 8443, 8880}
+            exposed = [r for r in rows if (r.get("internetdb") or {}).get("vulns") or set((r.get("internetdb") or {}).get("ports", [])) - common]
+            for r in exposed[:8]:
+                idb = r["internetdb"]
+                vulns = f" [red]{len(idb['vulns'])} CVE[/]" if idb.get("vulns") else ""
+                self.line(f"{r['ip']}  [dim]ports[/] {', '.join(map(str, idb.get('ports', [])[:12]))}{vulns}  [dim]{escape(', '.join(r['hosts'][:2]))}[/]")
         if data.get("origin_candidates"):
-            self.line(f"[yellow]possible origin IPs[/] {escape(', '.join(data['origin_candidates'][:10]))}")
+            self.line(f"[yellow]possible origin IPs[/] {escape(', '.join(data['origin_candidates'][: self.limit(10) or 999]))}")
 
     def netblocks(self, data: dict[str, Any]) -> None:
         ranges = data.get("ranges", [])
@@ -446,29 +509,86 @@ class Terminal:
         extras = data.get("extras") or {}
         origins = [o for o in extras.get("origins", []) if any(o.get(k) for k in ("security_txt", "robots", "sitemap", "favicon", "favicon_declared"))]
         weak_csp = [r for r in data.get("hosts", []) if any(i["severity"] == "HIGH" for i in r.get("csp_issues", []))]
-        if not (origins or weak_csp or data.get("new_names_from_certs") or extras.get("new_hosts")):
+        alive = [r for r in data.get("hosts", []) if "status" in r]
+        if not (origins or weak_csp or data.get("new_names_from_certs") or extras.get("new_hosts") or (self.verbose and alive)):
             return
         self.section("Web details", f"{data['alive']}/{data['probed']} answered" + (f" · {len(data.get('skipped_private', []))} private skipped" if data.get("skipped_private") else ""))
+        if self.verbose and alive:
+            table = _table("Host", "Chain / final URL", "Headers", "TLS", "CSP / cookies")
+            for r in sorted(alive, key=lambda x: x["host"]):
+                chain = " → ".join(str(c["status"]) for c in r.get("chain", []))
+                missing = [k for k, v in (r.get("headers") or {}).items() if not v]
+                headers = styled(r.get("grade", "-"), GRADE_STYLE.get(r.get("grade", ""))) + (f" [dim]no {escape(', '.join(missing))}[/]" if missing else "")
+                tls = r.get("tls") or {}
+                tls_cell = ("[red]" + escape(tls.get("error", "invalid")) + "[/]") if tls.get("valid") is False else (
+                    f"{escape(tls.get('issuer', ''))} [dim]{tls.get('days_left', '?')}d {escape(tls.get('protocol', ''))}[/]" if tls else "[dim]none[/]")
+                notes = [f"{i['severity'].lower()}: {i['issue']}" for i in r.get("csp_issues", []) if i["severity"] != "LOW"]
+                notes += [f"cookie {c['name']}: {', '.join(c['issues'])}" for c in r.get("cookies", []) if c["issues"]]
+                table.add_row(r["host"], f"{escape(chain)}\n[dim]{escape(r.get('url', ''))}[/]", headers, tls_cell, escape("\n".join(notes)) or "[dim]-[/]")
+            self.console.print(table)
         for o in origins:
             parts = []
             sec = o.get("security_txt")
             if sec:
-                parts.append("security.txt" + (f" [green]{escape(', '.join(sec['bug_bounty']))}[/]" if sec.get("bug_bounty") else "") + (" [red]expired[/]" if sec.get("expired") else ""))
-            robots = o.get("robots")
-            if robots:
-                parts.append(f"robots {robots['disallow_count']} disallow" + (f" [yellow]{escape(', '.join(robots['interesting'][:4]))}[/]" if robots.get("interesting") else ""))
+                parts.append("security.txt " + escape(", ".join(sec.get("contact", [])[:2]))
+                             + (f" [green]{escape(', '.join(sec['bug_bounty']))}[/]" if sec.get("bug_bounty") else "") + (" [red]expired[/]" if sec.get("expired") else ""))
             if o.get("sitemap"):
                 parts.append(f"sitemap {o['sitemap']['urls']} URLs")
             hashes = [str(o[k]["hash"]) for k in ("favicon", "favicon_declared") if o.get(k)]
             if hashes:
                 parts.append(f"favicon [dim]http.favicon.hash:[/]{' / '.join(hashes)}")
-            self.line(f"{escape(o['origin'])}  " + " · ".join(parts))
+            if parts:
+                self.line(f"{escape(o['origin'])}  " + " · ".join(parts))
+        self.robots(origins)
         for r in weak_csp[: self.limit(5)]:
             issues = "; ".join(i["issue"] for i in r["csp_issues"] if i["severity"] in ("HIGH", "MEDIUM"))
             self.line(f"[yellow]weak CSP[/] {escape(r['host'])}  [dim]{escape(issues)}[/]")
         names = data.get("new_names_from_certs", []) + extras.get("new_hosts", [])
         if names:
-            self.line(f"[yellow]new names[/] [dim](certificates, sitemaps)[/] {escape(', '.join(names[:12]))}")
+            self.line(f"[yellow]new names[/] [dim](certificates, sitemaps)[/] {escape(', '.join(names[: self.limit(12) or len(names)]))}")
+
+    def robots(self, origins: list[dict[str, Any]]) -> None:
+        """Show what each robots.txt actually contains: comments dimmed, sensitive-looking paths highlighted."""
+        with_robots = [o for o in origins if o.get("robots", {}).get("raw")]
+        if not with_robots:
+            return
+        groups: dict[str, list[str]] = {}
+        for o in with_robots:  # identical files (www and apex, mirrors) are shown once
+            groups.setdefault(o["robots"]["raw"], []).append(o["origin"])
+        for raw, owners in groups.items():
+            robots = next(o["robots"] for o in with_robots if o["robots"]["raw"] == raw)
+            interesting = set(robots.get("interesting", []))
+            self.console.print()
+            self.line(f"[bold]robots.txt[/] {escape(', '.join(owners))}  [dim]{robots['lines']} lines · {robots['disallow_count']} disallow"
+                      + (f" · {len(interesting)} sensitive-looking" if interesting else "") + "[/]")
+            lines = [line for line in raw.splitlines() if line.strip()]
+
+            def value_of(line: str) -> str:
+                return line.split(":", 1)[1].split("#", 1)[0].strip() if ":" in line else ""
+
+            def render(line: str) -> None:
+                if line.lstrip().startswith("#"):
+                    self.line(f"[dim]{escape(line)}[/]", indent=4)
+                elif value_of(line) in interesting:
+                    self.line(f"[yellow]{escape(line)}[/]", indent=4)
+                else:
+                    self.line(escape(line), indent=4)
+
+            if self.verbose or len(lines) <= 40:  # most robots.txt files are short: show them whole
+                for line in lines:
+                    render(line)
+            else:  # long files: the beginning, then every sensitive-looking line wherever it is
+                head = lines[:15]
+                for line in head:
+                    render(line)
+                flagged = list(dict.fromkeys(line.strip() for line in lines[15:] if value_of(line) in interesting))[:20]
+                if flagged:
+                    self.line("[dim]… sensitive-looking lines further down:[/]", indent=4)
+                    for line in flagged:
+                        render(line)
+                self.line(f"[dim]… {len(lines) - len(head) - len(flagged)} other lines (-v or --html)[/]", indent=4)
+            if robots.get("truncated"):
+                self.line("[dim]file truncated at 100 KB[/]", indent=4)
 
     def js(self, data: dict[str, Any]) -> None:
         self.section("JavaScript", f"{data['analysed']} files · {len(data['endpoints'])} endpoints · {len(data['secrets'])} secrets")
@@ -533,20 +653,38 @@ class Terminal:
             ("DNSSEC", (f"signed, algorithm {', '.join(map(str, dnssec.get('algorithms', [])))}{sig}") if dnssec.get("signed") else Text("not signed", style="yellow")),
             ("Wildcard", Text("yes → " + ", ".join(wildcard.get("answers", [])), style="yellow") if wildcard.get("detected") else "no"),
         ]
-        ns_rows = []
-        for ns in data.get("nameservers", []):
-            state = "ok" if ns.get("reachable") and ns.get("authoritative") and not ns.get("recursion_available") else (
-                "OPEN RECURSION" if ns.get("recursion_available") else ("not authoritative" if ns.get("reachable") else ns.get("error", "unreachable")))
-            ns_rows.append(f"{ns['name']} {'' if state == 'ok' else '(' + state + ')'}".strip())
-        if ns_rows:
-            rows.append(("Nameservers", ", ".join(ns_rows)))
+        if not self.verbose:
+            ns_rows = []
+            for ns in data.get("nameservers", []):
+                state = "ok" if ns.get("reachable") and ns.get("authoritative") and not ns.get("recursion_available") else (
+                    "OPEN RECURSION" if ns.get("recursion_available") else ("not authoritative" if ns.get("reachable") else ns.get("error", "unreachable")))
+                ns_rows.append(f"{ns['name']} {'' if state == 'ok' else '(' + state + ')'}".strip())
+            if ns_rows:
+                rows.append(("Nameservers", ", ".join(ns_rows)))
+        delegation = data.get("delegation") or {}
+        if self.verbose and delegation:
+            rows.append(("Parent NS", ", ".join(delegation.get("parent_ns", [])) or "-"))
+            rows.append(("Zone NS", ", ".join(delegation.get("child_ns", [])) or "-"))
         self.kv(rows)
+        if self.verbose and data.get("nameservers"):
+            table = _table("Nameserver", "IPs", "Authoritative", "Recursion", "SOA serial")
+            for ns in data["nameservers"]:
+                if not ns.get("reachable"):
+                    table.add_row(ns["name"], escape(", ".join(ns.get("ips", []))) or "-", f"[red]{escape(ns.get('error', 'unreachable'))}[/]", "", "")
+                    continue
+                table.add_row(ns["name"], escape(", ".join(ns.get("ips", []))), "[green]yes[/]" if ns.get("authoritative") else "[red]no[/]",
+                              "[red]OPEN[/]" if ns.get("recursion_available") else "[green]closed[/]", str(ns.get("soa_serial", "-")))
+            self.console.print(table)
+        if self.verbose and data.get("reverse_dns"):
+            for ip, ptrs in data["reverse_dns"].items():
+                self.line(f"[dim]PTR[/] {ip} → {escape(', '.join(ptrs) or 'none')}")
         for host, info in (data.get("cname_targets") or {}).items():
             takeover = info.get("takeover") or {}
             verdict = takeover.get("verdict")
             if info.get("dangling") or verdict in ("likely", "fingerprint", "edge case") or self.verbose:
                 style = "bold red" if verdict in ("likely", "fingerprint") or info.get("dangling") else ("yellow" if verdict == "edge case" else "dim")
-                self.line(f"{escape(host)} → {escape(info['target'])}  [{style}]{escape(verdict or info.get('target_status', ''))}[/]")
+                hint = f" [dim]{escape(info.get('service_hint', ''))}[/]" if self.verbose and info.get("service_hint") else ""
+                self.line(f"{escape(host)} → {escape(info['target'])}  [{style}]{escape(verdict or info.get('target_status', ''))}[/]{hint}")
 
     def whois(self, data: dict[str, Any]) -> None:
         if not self.verbose:

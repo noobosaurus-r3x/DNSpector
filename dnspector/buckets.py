@@ -14,7 +14,7 @@ import requests
 
 from dnspector.resolver import query
 
-USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.4; +https://github.com/noobosaurus-r3x/DNSpector)"
+USER_AGENT = "Mozilla/5.0 (compatible; DNSpector/2.5; +https://github.com/noobosaurus-r3x/DNSpector)"
 SUFFIXES = ["backup", "backups", "prod", "production", "dev", "staging", "test", "assets", "static", "media", "uploads",
             "files", "data", "logs", "public", "private", "cdn", "images", "img", "web", "www", "internal", "archive",
             "db", "dump", "export", "reports", "documents", "docs", "config", "bucket", "storage", "app", "api"]

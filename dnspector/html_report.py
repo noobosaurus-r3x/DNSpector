@@ -79,6 +79,7 @@ table.assets td:nth-child(5){max-width:240px}table.assets td:nth-child(6){max-wi
 table.assets img.shot{width:140px;border-radius:6px;border:1px solid var(--line)}
 #lightbox{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;padding:24px}
 #lightbox.on{display:flex}#lightbox img{max-width:100%;max-height:100%;border-radius:8px;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+details>summary{cursor:pointer;margin:6px 0}pre.robots{max-height:460px;overflow:auto}
 pre.list{background:var(--code);border-radius:8px;padding:10px 12px;white-space:pre-wrap;word-break:break-all;margin:6px 0;font-size:12px}
 @media (max-width:900px){.layout{grid-template-columns:1fr}aside{position:static;height:auto;border-right:none;border-bottom:1px solid var(--line)}
 main{padding:16px}.finding{grid-template-columns:62px 1fr}.finding .mod{display:none}}
@@ -427,6 +428,7 @@ def _http(data: dict[str, Any], scope: str) -> tuple[str, str]:
                             mono(" / ".join(hashes)) if hashes else '<span class="muted">-</span>'])
     if origin_rows:
         out += "<h3>Origin files</h3>" + table(["Origin", "security.txt", "robots.txt", "Sitemap", "Favicon hash"], origin_rows)
+    out += _robots_files(extras.get("origins", []))
     if extras.get("favicon_groups"):
         out += "<h3>Favicon pivots</h3>" + table(["Shodan", "FOFA", "Origins"], [[mono(g["shodan"]), mono(g["fofa"]), e(", ".join(g["origins"]))] for g in extras["favicon_groups"]])
     names = data.get("new_names_from_certs", []) + extras.get("new_hosts", [])
@@ -435,6 +437,29 @@ def _http(data: dict[str, Any], scope: str) -> tuple[str, str]:
     if data.get("skipped_private"):
         out += f'<p class="muted">Not probed (private or loopback addresses): {e(", ".join(data["skipped_private"]))}</p>'
     return f'{data.get("alive", 0)}/{data.get("probed", 0)} answered', out
+
+
+def _robots_files(origins: list[dict[str, Any]]) -> str:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for o in origins:
+        if (o.get("robots") or {}).get("raw"):
+            groups.setdefault(o["robots"]["raw"], []).append(o)
+    if not groups:
+        return ""
+    blocks = []
+    for raw, owners in groups.items():
+        robots = owners[0]["robots"]
+        interesting = set(robots.get("interesting", []))
+        lines = []
+        for line in raw.splitlines():
+            value = line.split(":", 1)[1].split("#", 1)[0].strip() if ":" in line else ""
+            cls = "muted" if line.lstrip().startswith("#") else ("warn" if value in interesting else "")
+            lines.append(f'<span class="{cls}">{e(line)}</span>' if cls else e(line))
+        summary = (f'{mono(", ".join(o["origin"] for o in owners))} <span class="muted">· {robots["lines"]} lines · '
+                   f'{robots["disallow_count"]} disallow{f" · {len(interesting)} sensitive-looking" if interesting else ""}</span>')
+        blocks.append(f'<details open><summary>{summary}</summary><pre class="list robots">{chr(10).join(lines)}</pre>'
+                      f'{"<p class=muted>File truncated at 100 KB.</p>" if robots.get("truncated") else ""}</details>')
+    return "<h3>robots.txt</h3>" + "".join(blocks)
 
 
 def _js(data: dict[str, Any], scope: str) -> tuple[str, str]:
@@ -589,7 +614,8 @@ def _target(result: dict[str, Any], index: int) -> tuple[str, str]:
             nav.append(f'<div class="group">{e(grp)}</div>')
             group = grp
         nav.append(f'<a class="nav" href="#{p}{key}">{e(title)}</a>')
-        parts.append(card(f"{p}{key}", title, note, body, open_=(key == "screenshots")))
+        has_robots = key == "http" and any((o.get("robots") or {}).get("raw") for o in (result[key].get("extras") or {}).get("origins", []))
+        parts.append(card(f"{p}{key}", title, note, body, open_=(key == "screenshots" or has_robots)))
     return "".join(nav), "".join(parts)
 
 
