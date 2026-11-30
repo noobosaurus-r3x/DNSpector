@@ -74,6 +74,7 @@ h1{font-size:24px;line-height:1.2;margin:0}h2{font-size:15px;margin:0}h3{font-si
 .fact{border:1px solid var(--border);border-radius:8px;padding:10px 12px}.fact .k{color:var(--muted);font-size:11.5px}.fact .v{margin-top:2px;word-break:break-word}
 .kpis{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0 4px}.kpi{flex:1;min-width:120px;border:1px solid var(--border);border-radius:8px;padding:10px 14px}
 .kpi b{display:block;font-size:22px;line-height:1.2}.kpi span{color:var(--muted);font-size:12px}
+a.kpi{color:inherit;text-decoration:none}a.kpi:hover{border-color:var(--accent);text-decoration:none}a.kpi:hover span{color:var(--accent)}
 .bars{display:grid;grid-template-columns:minmax(80px,max-content) 1fr 3ch;gap:6px 10px;align-items:center;font-size:12.5px}
 .bars .label{color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}
 .bars .track{display:block;background:var(--code);border-radius:99px;height:8px;overflow:hidden}.bars .fill{display:block;height:100%;background:var(--accent);border-radius:99px}
@@ -112,6 +113,7 @@ pre.list{background:var(--code);border-radius:8px;padding:10px 12px;white-space:
 pre.robots{max-height:460px;overflow:auto}details>summary{cursor:pointer;margin:6px 0}
 .clip{display:inline-block;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}.nowrap{white-space:nowrap}
 td .ips div{white-space:nowrap}
+table.names .clip{display:block;max-width:360px}
 table.assets td:nth-child(1){min-width:190px;max-width:300px;white-space:normal}table.assets td:nth-child(1) .mono{overflow-wrap:break-word;word-break:break-word}
 table.assets td:nth-child(3){max-width:170px}
 table.assets .clip{display:block;max-width:180px}table.assets td:nth-child(5){max-width:260px}
@@ -232,6 +234,8 @@ JS = r"""(function () {
     const scope = b.closest('[data-scope-root]'), info = HOSTS[scope.dataset.target] || {}, name = scope.dataset.name || 'dnspector';
     const hosts = $$('[data-row]', scope).filter(r => !r.hidden).map(r => r.dataset.host).filter(Boolean);
     if (b.dataset.export === 'hosts') download(`${name}-hosts.txt`, hosts.join('\n') + '\n', 'text/plain');
+    if (b.dataset.export === 'names') download(`${name}-subdomains.txt`, hosts.join('\n') + '\n', 'text/plain');
+    if (b.dataset.export === 'copy') b.dataset.copy = hosts.join('\n');  // the copy handler below sends it
     if (b.dataset.export === 'urls') download(`${name}-urls.txt`, hosts.map(h => (info[h] || {}).url).filter(Boolean).join('\n') + '\n', 'text/plain');
     if (b.dataset.export === 'csv') {
       const cols = ['host', 'ips', 'network', 'asn', 'status', 'url', 'title', 'tech', 'tls_days', 'flags'];
@@ -248,6 +252,11 @@ JS = r"""(function () {
     catch (e) { const t = document.createElement('textarea'); t.value = b.dataset.copy; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); } catch (x) {} t.remove(); }
     const label = b.textContent; b.textContent = 'Copied'; setTimeout(() => { b.textContent = label; }, 1200);
   });
+
+  // A link to a folded section (sidebar, overview figures) opens it.
+  const openTarget = id => { const el = id && document.getElementById(id); if (el && el.tagName === 'DETAILS') el.open = true; };
+  document.addEventListener('click', ev => { const a = ev.target.closest('a[href^="#"]'); if (a) openTarget(decodeURIComponent(a.getAttribute('href').slice(1))); });
+  openTarget(decodeURIComponent(location.hash.slice(1)));
 
   // Host panel: everything known about one host, in one place.
   const drawer = $('#drawer'), overlay = $('#overlay');
@@ -485,10 +494,12 @@ def hosts_data(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 # ---- summary blocks ----------------------------------------------------------------------------------
-def overview_block(result: dict[str, Any]) -> str:
+def overview_block(result: dict[str, Any], index: int = 0) -> str:
     data = result.get("overview") or {}
     facts = "".join(f'<div class="fact"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>' for k, v in data.get("facts", []))
-    kpis = "".join(f'<div class="kpi"><b>{e(v)}</b><span>{e(k)}</span></div>' for k, v in (data.get("surface") or {}).items())
+    links = {"subdomains": f"#t{index}-subdomain-list", "live hosts": f"#t{index}-assets", "web services": f"#t{index}-assets"}
+    kpis = "".join(f'<a class="kpi" href="{links[k]}"><b>{e(v)}</b><span>{e(k)}</span></a>' if k in links else
+                   f'<div class="kpi"><b>{e(v)}</b><span>{e(k)}</span></div>' for k, v in (data.get("surface") or {}).items())
     findings = result.get("findings", [])
     counts = Counter(f["severity"] for f in findings)
     total = sum(counts.values()) or 1
@@ -625,6 +636,50 @@ def assets_block(assets: list[dict[str, Any]], index: int, domain: str) -> str:
             f'<input data-filter type="search" placeholder="Filter hosts…" aria-label="Filter hosts">{status_chips}<span class="sep"></span>{toggles}'
             f'<span class="sep"></span>{exports}<span class="count"></span></div>'
             f'<table class="assets"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
+
+
+NAME_STATES = {"live": "resolves", "dangling": "dangling CNAME", "wildcard": "wildcard answer", "none": "no address", "unknown": "not checked"}
+
+
+def subdomain_list(result: dict[str, Any], index: int, domain: str) -> tuple[str, str]:
+    """Every name found for the domain, whatever the source: where it points, or that it does not resolve."""
+    subs = result.get("subdomains") or {}
+    resolved, host_sources = subs.get("resolved") or {}, subs.get("host_sources") or {}
+    assets = {a["host"]: a for a in result.get("assets") or []}
+    names = sorted({h for h in [*subs.get("subdomains", []), *assets] if h.endswith("." + domain)})
+    if not names:
+        return "", ""
+    rows, attrs, counts = [], [], Counter()
+    for name in names:
+        asset, info = assets.get(name) or {}, resolved.get(name) or {}
+        ips = asset.get("ips") or info.get("a", []) + info.get("aaaa", [])
+        cname = asset.get("cname") or info.get("cname", "")
+        if info.get("wildcard") or "wildcard zone" in asset.get("flags", []):
+            state = "wildcard"
+        elif ips:
+            state = "live"
+        elif cname:
+            state = "dangling"
+        else:
+            state = "none" if resolved or asset else "unknown"
+        counts[state] += 1
+        address = "".join(f"<div>{e(ip)}</div>" for ip in ips[:2]) + (f'<div class="muted">+{len(ips) - 2}</div>' if len(ips) > 2 else "")
+        if cname:
+            address += f'<span class="muted clip" title="{e(cname)}">→ {e(cname)}</span>'
+        if not ips:
+            address += f'<div class="{"warn" if state == "dangling" else "muted"}">{e(NAME_STATES[state])}</div>'
+        found_by = sorted(set(asset.get("sources", [])) | set(host_sources.get(name, [])))
+        rows.append([host_button(name, index) if asset else mono(name), f'<div class="ips mono">{address}</div>', e(", ".join(found_by))])
+        attrs.append(f'data-host="{e(name)}" data-status="{state}"')
+    chips_html = "".join(f'<button type="button" class="chip" data-group="status" data-value="{k}" aria-pressed="false">{v} {counts[k]}</button>'
+                         for k, v in NAME_STATES.items() if counts[k])
+    head = "".join(f'<th scope="col" data-sortable>{h}</th>' for h in ("Name", "Points to", "Found by"))
+    body = "".join(f"<tr data-row {a}>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r, a in zip(rows, attrs))
+    note = f"{len(names)} names" + "".join(f" · {counts[k]} {w}" for k, w in (("live", "resolve"), ("none", "without an address")) if counts[k])
+    return note, (f'<div data-scope-root data-target="{index}" data-name="{e(domain)}"><div class="toolbar">'
+                  f'<input data-filter type="search" placeholder="Filter names…" aria-label="Filter names">{chips_html}<span class="sep"></span>'
+                  '<button type="button" data-export="copy" data-copy="">Copy</button><button type="button" data-export="names">Download .txt</button>'
+                  f'<span class="count"></span></div><table class="names"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
 
 
 def gallery_block(data: dict[str, Any], index: int) -> tuple[str, str]:
@@ -797,11 +852,8 @@ def _subdomains(data: dict[str, Any], scope: str) -> tuple[str, str]:
             chips_html.append(f'<span class="chip risk" title="{e(errors[name])}">{e(name)} ✗ {e(sources.reason(errors[name]))}</span>')
         else:
             chips_html.append(f'<span class="chip">{e(name)} <b>{count}</b></span>')
-    resolved = data.get("resolved") or {}
-    unresolved = sorted(set(data.get("subdomains", [])) - set(resolved)) if resolved else data.get("subdomains", [])
-    body = f'<div>{" ".join(chips_html)}</div>'
-    if unresolved:
-        body += f'<h3>{"Unresolved" if resolved else "All"} names ({len(unresolved)})</h3><pre class="list">{e(chr(10).join(unresolved))}</pre>'
+    body = (f'<div>{" ".join(chips_html)}</div><p class="muted small">The full list, with the address of each name, is in '
+            f'<a href="#{e(scope.split("-")[0])}-subdomain-list">Subdomains</a>.</p>')
     return f'{data["count"]} names', body
 
 
@@ -1040,13 +1092,17 @@ def _target(result: dict[str, Any], index: int) -> tuple[str, str, dict[str, Any
     parts = [f'<header class="page" id="{p}top"><div><h1>{e(domain)}</h1>'
              f'<div class="meta">{e(result.get("started", "")[:16].replace("T", " "))} UTC · resolver {e(", ".join(result.get("resolver", [])[:2]))}'
              f'{" · domain does not exist (NXDOMAIN)" if result.get("exists") is False else ""}</div></div><div>{sev_row}</div></header>',
-             card(f"{p}overview", "Overview", "", overview_block(result), collapsible=False),
+             card(f"{p}overview", "Overview", "", overview_block(result, index), collapsible=False),
              card(f"{p}findings", "Findings", f"{len(findings)} total · click a host to see everything about it",
                   findings_block(findings, index, domain, list(hosts)), collapsible=False)]
     if assets:
         nav.append(f'<a href="#{p}assets">Assets <span>{len(assets)}</span></a>')
         parts.append(card(f"{p}assets", "Assets", f'{len(assets)} hosts · {sum(1 for a in assets if a.get("http"))} web services',
                           assets_block(assets, index, domain), collapsible=False))
+    names_note, names_body = subdomain_list(result, index, domain)
+    if names_body:
+        nav.append(f'<a href="#{p}subdomain-list">Subdomains <span>{names_note.split()[0]}</span></a>')
+        parts.append(card(f"{p}subdomain-list", "Subdomains", names_note, names_body, open_=False))
     if "screenshots" in result:
         note, body = gallery_block(result["screenshots"], index)
         nav.append(f'<a href="#{p}screenshots">Screenshots <span>{sum(1 for x in result["screenshots"].get("shots", []) if x.get("file"))}</span></a>')

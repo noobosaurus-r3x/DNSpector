@@ -1094,5 +1094,27 @@ class DataSources(unittest.TestCase):
         self.assertNotIn("position:sticky;top:57px", page)  # table headers stay in place
 
 
+class SubdomainList(unittest.TestCase):
+    def test_one_list_with_every_name(self):
+        result = {"target": "example.com", "resolver": [], "started": "", "findings": [],
+                  "subdomains": {"count": 4, "subdomains": ["a.example.com", "gone.example.com", "old.example.com", "x.example.com"],
+                                 "sources": {"crt.sh": 4}, "host_sources": {"a.example.com": ["crt.sh"], "old.example.com": ["crt.sh"]},
+                                 "resolved": {"a.example.com": {"a": ["192.0.2.1"]}, "gone.example.com": {"cname": "gone.herokuapp.com", "dangling": True}}},
+                  "overview": {"surface": {"subdomains": 5}},
+                  "assets": [{"host": "example.com", "ips": ["192.0.2.9"], "flags": [], "sources": ["apex"]},
+                             {"host": "a.example.com", "ips": ["192.0.2.1"], "flags": [], "sources": ["crt.sh"]},
+                             {"host": "brute.example.com", "ips": ["192.0.2.2"], "flags": [], "sources": ["bruteforce"]}]}
+        note, body = html_report.subdomain_list(result, 0, "example.com")
+        self.assertEqual(note, "5 names · 2 resolve · 2 without an address")
+        self.assertEqual(body.count("<tr data-row"), 5)  # passive names and brute-force finds, never the apex
+        self.assertIn('data-host="brute.example.com" data-status="live"', body)
+        self.assertIn('data-host="gone.example.com" data-status="dangling"', body)
+        self.assertIn('data-host="old.example.com" data-status="none"', body)
+        self.assertIn('data-export="names"', body)
+        page = html_report.render([result])
+        self.assertIn('href="#t0-subdomain-list">Subdomains <span>5</span>', page)
+        self.assertIn('<a class="kpi" href="#t0-subdomain-list">', page)
+
+
 if __name__ == "__main__":
     unittest.main()

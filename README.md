@@ -48,6 +48,7 @@ The HTML report is a single file with no external resources, so it opens offline
 
 - **Host panel.** Clicking a host anywhere opens a side panel with its addresses, network, web status, missing headers, TLS, findings and screenshot.
 - **Assets table.** Every column sorts on click. Filters cover text, HTTP status, risk flags, screenshots and CDN, and "hide noise" drops wildcard, private and unresolved names.
+- **Subdomains.** One list holds every name found, from passive sources, zone transfer, brute force or permutations. It shows where each name points, or that it has no address, and which sources found it. Copy and Download .txt take the names currently shown. The subdomain count in the overview links to it.
 - **Exports.** The assets table downloads as CSV, a list of URLs or a list of hosts, respecting the active filters.
 - **Findings.** Findings are grouped by severity, with informational ones folded. Module chips filter them, hosts link to their panel, and a Copy button gives the command that checks each one again (`dig`, `curl`, `whois`).
 - **Overview charts.** Small bar charts show findings by severity, web responses, hosting networks and technologies.
