@@ -77,6 +77,8 @@ def collect(result: dict[str, Any]) -> list[dict[str, Any]]:
         down = [org for org, status in crtsh_org.items() if "unavailable" in status]
         rows.append(_row("crt.sh", "related domains (organisation search)", "failed" if down else "ok", None, "",
                          "no answer" if down else ""))
+    for err in result.get("module_errors") or []:  # a module that crashed left a gap too
+        rows.append(_row(err["module"], "DNSpector module", "failed", None, "", f"internal error ({err['error']})"))
     return rows
 
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import ipaddress
 import re
 import sys
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,28 +20,63 @@ from dnspector import (archive, assets, bruteforce, buckets, checks, cloud, dele
 from dnspector.resolver import ResolverError, build_resolver, normalize_domain, query
 from dnspector.term import Terminal
 
+DOCS_URL = "https://github.com/noobosaurus-r3x/DNSpector#readme"
+ISSUES_URL = "https://github.com/noobosaurus-r3x/DNSpector/issues"
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
 
+EXAMPLES = """examples:
+  dnspector example.com                        DNS records and the services they reveal
+  dnspector example.com -a --html report.html  every light module, with an HTML report
+  dnspector example.com -A                     everything except brute force
+  dnspector example.com -e -c                  mail security and DNS posture only
+  dnspector -iL scope.txt -a -o -              several targets, JSON on stdout
+  dnspector example.com -b -W words.txt        brute force (never part of -a or -A)"""
+
+DESCRIPTION = "DNS reconnaissance and analysis for security assessments. No API key needed."
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse, plus a suggestion when a flag is mistyped (--jsn -> --json)."""
+
+    def error(self, message: str):  # type: ignore[override]
+        unknown = re.match(r"unrecognized arguments: (.+)", message)
+        if unknown:
+            known = [o for action in self._actions for o in action.option_strings]
+            hints = [f"{arg} -> {match[0]}" for arg in unknown.group(1).split() if arg.startswith("-")
+                     for match in [difflib.get_close_matches(arg.split("=")[0], known, n=1, cutoff=0.6)] if match]
+            if hints:
+                message += f"\n  did you mean: {', '.join(hints)}"
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {message}\n  run '{self.prog} --help' to see every option\n")
+
+
+def concise_help() -> str:
+    """Shown when dnspector runs with no target: what it is, how to start, where to read more."""
+    return f"{DESCRIPTION}\n\nusage: dnspector [options] DOMAIN [DOMAIN ...]\n\n{EXAMPLES}\n\nrun 'dnspector --help' to see every option, or read {DOCS_URL}\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="dnspector",
-        description="DNS enumeration and analysis tool for security assessments.",
+        usage="%(prog)s [options] DOMAIN [DOMAIN ...]",
+        description=f"{DESCRIPTION}\n\n{EXAMPLES}",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "examples:\n"
-            "  dnspector example.com                     records + infrastructure/services intel\n"
-            "  dnspector example.com -r all              every supported record type\n"
-            "  dnspector example.com -e -c               email security + DNS posture\n"
-            "  dnspector example.com -sd -i -H           subdomains, IP/ASN intel, web probing\n"
-            "  dnspector example.com -a --html report.html\n"
-            "  dnspector example.com -b -W words.txt     active brute force\n"
-            "  dnspector -iL scope.txt -a --json -o out.json\n"
+            "exit status: 0 success, 1 a target or a module failed, 2 usage error, 130 interrupted\n"
+            f"documentation: {DOCS_URL}\n"
+            f"report a bug: {ISSUES_URL}\n"
         ),
     )
     parser.add_argument("targets", nargs="*", help="target domain(s)")
     parser.add_argument("-iL", "--input-list", metavar="FILE", help="read targets from a file (one per line)")
     parser.add_argument("-n", "--nameserver", metavar="NS", default="", help="nameserver IP or hostname to query")
+
+    presets = parser.add_argument_group("scan presets")
+    presets.add_argument("-a", "--all", action="store_true",
+                         help="every light module (-r all -w -e -c -p -zt -zw -s -C -R -U -sd --resolve -i -H)")
+    presets.add_argument("-A", "--aggressive", action="store_true",
+                         help="-a plus -P -N -B -J -S; brute force stays separate (add -b explicitly)")
 
     modules = parser.add_argument_group("modules (default: -r when nothing is selected)")
     modules.add_argument("-r", "--records", nargs="*", metavar="TYPE", default=None,
@@ -69,10 +106,19 @@ def build_parser() -> argparse.ArgumentParser:
                          help="ASN/org/country per IP, CDN vs origin, open ports from Shodan InternetDB")
     modules.add_argument("-H", "--http", action="store_true",
                          help="probe web services: status, title, tech/WAF, headers, CSP, cookies, TLS certificate")
-    modules.add_argument("-a", "--all", action="store_true",
-                         help="every light module (-r all -w -e -c -p -zt -zw -s -C -R -U -sd --resolve -i -H)")
-    modules.add_argument("-A", "--aggressive", action="store_true",
-                         help="-a plus -P -N -B -J -S; brute force stays separate (add -b explicitly)")
+
+    out = parser.add_argument_group("output")
+    out.add_argument("--json", action="store_true", help="print JSON instead of text")
+    out.add_argument("--html", metavar="FILE", help="write a self-contained HTML report ('-' for stdout)")
+    out.add_argument("-o", "--output", metavar="FILE", help="also write results to FILE (.json, .html, or plain text; '-' = JSON on stdout)")
+    out.add_argument("--no-color", action="store_true", help="disable colors")
+    out.add_argument("--no-banner", action="store_true", help="do not print the banner")
+    out.add_argument("-q", "--quiet", action="store_true", help="no banner and no progress spinner")
+    out.add_argument("-v", "--verbose", action="store_true", help="show everything: full dumps, unresolved and dead hosts")
+    out.add_argument("--save", action="store_true", help="save the scan in the history (see --state-dir)")
+    out.add_argument("--diff", action="store_true", help="show what changed since the last saved scan, then save this one")
+    out.add_argument("--state-dir", metavar="DIR", help=f"scan history folder (default: {history.default_state_dir()})")
+    out.add_argument("-V", "--version", action="version", version=f"DNSpector {__version__}")
 
     tuning = parser.add_argument_group("tuning")
     tuning.add_argument("--resolve", action="store_true", help="resolve passive subdomains and check their CNAMEs (implies -sd)")
@@ -95,19 +141,6 @@ def build_parser() -> argparse.ArgumentParser:
     tuning.add_argument("--rate", type=float, default=0.0, help="max DNS queries/second for brute force (0 = unlimited)")
     tuning.add_argument("-t", "--timeout", type=float, default=5.0, metavar="SEC", help="DNS timeout in seconds (default: 5)")
     tuning.add_argument("--http-timeout", type=float, default=15.0, help="HTTP timeout in seconds (default: 15)")
-
-    out = parser.add_argument_group("output")
-    out.add_argument("--json", action="store_true", help="print JSON instead of text")
-    out.add_argument("--html", metavar="FILE", help="write a self-contained HTML report")
-    out.add_argument("-o", "--output", metavar="FILE", help="also write results to FILE (.json, .html, or plain text)")
-    out.add_argument("--no-color", action="store_true", help="disable colors")
-    out.add_argument("--no-banner", action="store_true", help="do not print the banner")
-    out.add_argument("-q", "--quiet", action="store_true", help="no banner and no progress spinner")
-    out.add_argument("-v", "--verbose", action="store_true", help="show everything: full dumps, unresolved and dead hosts")
-    out.add_argument("--save", action="store_true", help="save the scan in the history (see --state-dir)")
-    out.add_argument("--diff", action="store_true", help="show what changed since the last saved scan, then save this one")
-    out.add_argument("--state-dir", metavar="DIR", help=f"scan history folder (default: {history.default_state_dir()})")
-    out.add_argument("-V", "--version", action="version", version=f"DNSpector {__version__}")
     return parser
 
 
@@ -233,10 +266,14 @@ def finding_dicts(items) -> list[dict[str, str]]:
 
 
 class Step:
-    """Spinner while a module runs, then one compact progress line (module, summary, duration)."""
+    """Spinner while a module runs, then one compact progress line (module, summary, duration).
 
-    def __init__(self, term: Terminal | None, label: str) -> None:
-        self.term, self.label, self.summary, self.live = term, label, "", None
+    An unexpected error in a module is recorded in ``result["module_errors"]`` and reported, and the scan goes on:
+    one broken module never costs the results of the others. Ctrl-C is never swallowed.
+    """
+
+    def __init__(self, term: Terminal | None, result: dict[str, Any], label: str) -> None:
+        self.term, self.result, self.label, self.summary, self.live = term, result, label, "", None
 
     def __enter__(self) -> "Step":
         self.start = time.monotonic()
@@ -249,19 +286,74 @@ class Step:
         if self.live is not None and hasattr(self.live, "update"):
             self.live.update(f"[cyan]{message}")
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         if self.term is not None:
-            self._ctx.__exit__(*exc)
-            if exc[0] is None:
+            self._ctx.__exit__(exc_type, exc, tb)
+        if exc_type is None:
+            if self.term is not None:
                 self.term.progress(self.label, self.summary, time.monotonic() - self.start)
+            return False
+        if not issubclass(exc_type, Exception):
+            return False
+        message = describe_error(exc)
+        self.result.setdefault("module_errors", []).append({"module": self.label, "error": message})
+        report_internal_error(self.term, f"{self.label} failed ({message}); the scan goes on", exc)
+        return True
+
+
+def describe_error(exc: BaseException) -> str:
+    detail = str(exc).splitlines()[0][:160] if str(exc) else ""
+    return f"{exc.__class__.__name__}: {detail}" if detail else exc.__class__.__name__
+
+
+def report_internal_error(term: Terminal | None, message: str, exc: BaseException) -> None:
+    """A bug, not a network problem: say so plainly, show the traceback with -v, and where to report it."""
+    hint = f"this is a bug in DNSpector, please report it with the command you ran: {ISSUES_URL}"
+    if term is not None:
+        term.error(message)
+        term.err.print(f"    [dim]{hint}[/]")
+        if term.verbose:
+            term.err.print("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)), markup=False, highlight=False)
+    else:
+        print(f"dnspector: {message}\n  {hint}", file=sys.stderr)
+
+
+def expiry_findings(expiration_date: str | None) -> list[dict[str, str]]:
+    if not expiration_date:
+        return []
+    try:
+        expires = datetime.fromisoformat(expiration_date.replace("Z", "+00:00"))
+    except ValueError:
+        return []
+    expires = expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)
+    days = (expires - datetime.now(timezone.utc)).days
+    if days < 0:
+        return [{"severity": "HIGH", "title": f"Domain registration expired {-days} days ago", "detail": "May be available for registration."}]
+    if days < 30:
+        return [{"severity": "MEDIUM", "title": f"Domain registration expires in {days} days", "detail": ""}]
+    return []
 
 
 TAKEOVER_TITLES = ("Subdomain takeover", "Possible subdomain takeover", "Dangling CNAME", "NS delegation takeover",
                    "Referenced domain", "Lame delegation")
 
 
-def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) -> dict[str, Any]:
+def scan_safely(domain: str, args: argparse.Namespace, term: Terminal | None) -> dict[str, Any]:
+    """Last safety net: an error outside any module keeps what was collected and lets the next target run."""
     result: dict[str, Any] = {"target": domain, "started": datetime.now(timezone.utc).isoformat()}
+    try:
+        return scan_target(domain, args, term, result)
+    except Exception as exc:
+        message = describe_error(exc)
+        report_internal_error(term, f"scan of {domain} stopped ({message})", exc)
+        result["error"] = f"internal error: {message}"
+        result.setdefault("findings", [])
+        return result
+
+
+def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None, result: dict[str, Any] | None = None) -> dict[str, Any]:
+    if result is None:
+        result = {"target": domain, "started": datetime.now(timezone.utc).isoformat()}
     findings: list[dict[str, str]] = []
 
     def add(items, module: str) -> None:
@@ -290,82 +382,73 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         types, invalid = records.normalize_record_types(args.records)
         if invalid and term:
             term.warn(f"ignored unknown record types: {', '.join(invalid)}")
-        with Step(term, "DNS records") as step:
+        with Step(term, result, "DNS records") as step:
             result["records"] = records.to_dict(records.enumerate_records(resolver, domain, types, threads=min(args.threads, 16)))
             step.summary = f"{sum(len(r.get('records', [])) for r in result['records'].values())} records"
 
     if args.whois:
-        with Step(term, "Registration") as step:
+        with Step(term, result, "Registration") as step:
             info = whois_lookup.lookup(domain, timeout=args.http_timeout)
             result["whois"] = info.to_dict()
             step.summary = info.registrar or info.error or ""
-        if info.expiration_date:
-            try:
-                expires = datetime.fromisoformat(info.expiration_date.replace("Z", "+00:00"))
-                expires = expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)
-                days = (expires - datetime.now(timezone.utc)).days
-                if days < 0:
-                    add([{"severity": "HIGH", "title": f"Domain registration expired {-days} days ago", "detail": "May be available for registration."}], "Registration")
-                elif days < 30:
-                    add([{"severity": "MEDIUM", "title": f"Domain registration expires in {days} days", "detail": ""}], "Registration")
-            except ValueError:
-                pass
+            add(expiry_findings(info.expiration_date), "Registration")
 
     if exists and args.email:
         selectors = list(email_security.COMMON_DKIM_SELECTORS)
         if args.dkim_selectors:
             selectors = [x.strip() for x in args.dkim_selectors.split(",") if x.strip()] + selectors
-        with Step(term, "Email security") as step:
+        with Step(term, result, "Email security") as step:
             report = email_security.analyze(resolver, domain, selectors)
             result["email"] = report.to_dict()
             step.summary = f"DMARC {report.dmarc_tags.get('p', 'missing')}, SPF {'present' if report.spf else 'missing'}"
-        add(report.findings, "Mail")
+            add(report.findings, "Mail")
 
     if exists and (args.records is not None or args.email):
-        with Step(term, "Services intel") as step:
+        with Step(term, result, "Services intel") as step:
             result["intel"] = intel.build(resolver, domain, result)
             step.summary = f"{len(result['intel']['services'])} services, {len(result['intel']['emails'])} emails"
-        add(intel.findings(result["intel"], domain), "DNS")
+            add(intel.findings(result["intel"], domain), "DNS")
 
     if exists and args.srv:
-        with Step(term, "SRV & well-known names") as step:
+        with Step(term, result, "SRV & well-known names") as step:
             result["srv"] = wellknown.discover(resolver, domain, threads=min(args.threads, 16))
             step.summary = f"{len(result['srv']['srv'])} SRV, {len(result['srv']['hosts'])} hosts"
-        add(wellknown.findings(result["srv"]), "DNS")
+            add(wellknown.findings(result["srv"]), "DNS")
 
     if exists and args.cloud:
-        with Step(term, "Cloud tenants & SaaS") as step:
+        with Step(term, result, "Cloud tenants & SaaS") as step:
             result["cloud"] = cloud.discover(resolver, domain, firebase_projects(resolver, domain, result),
                                              timeout=min(args.http_timeout, 10.0))
             step.summary = f"Entra {result['cloud']['microsoft'].get('namespace', '?')}, {len(result['cloud']['saas'])} SaaS"
-        add(cloud.findings(result["cloud"]), "Cloud")
+            add(cloud.findings(result["cloud"]), "Cloud")
 
     if exists and args.propagation:
-        with Step(term, "Propagation") as step:
+        with Step(term, result, "Propagation") as step:
             result["propagation"] = propagation.check(domain, timeout=max(3.0, min(args.timeout, 5.0)))
             step.summary = f"{result['propagation']['responding']} resolvers, {len(result['propagation']['outliers'])} differences"
-        add(propagation.findings(result["propagation"]), "DNS")
+            add(propagation.findings(result["propagation"]), "DNS")
 
     axfr: list = []
     if exists and args.zone_transfer:
-        with Step(term, "Zone transfer") as step:
+        with Step(term, result, "Zone transfer") as step:
             axfr = zone_transfer.check_zone_transfer(resolver, domain, args.nameserver or None,
                                                      timeout=max(args.timeout, 10), all_ips=args.verbose)
             result["zone_transfer"] = [a.to_dict() for a in axfr]
             leaked_count = sum(1 for a in axfr if a.success)
             step.summary = f"ALLOWED on {leaked_count} server(s)" if leaked_count else "refused everywhere"
-        add([{"severity": "HIGH", "title": f"Zone transfer allowed on {a.nameserver} ({a.ip})",
-              "detail": f"{len(a.records)} records disclosed"} for a in axfr if a.success], "DNS")
+            add([{"severity": "HIGH", "title": f"Zone transfer allowed on {a.nameserver} ({a.ip})",
+                  "detail": f"{len(a.records)} records disclosed"} for a in axfr if a.success], "DNS")
 
     if exists and args.zone_walk:
-        with Step(term, "NSEC zone walking") as step:
+        with Step(term, result, "NSEC zone walking") as step:
             result["zone_walk"] = zone_walk.walk(resolver, domain, max_names=args.walk_limit, timeout=args.timeout, threads=args.threads)
             step.summary = f"{len(result['zone_walk']['names'])} names" if result["zone_walk"]["names"] else result["zone_walk"]["mode"]
-        add(zone_walk.findings(result["zone_walk"]), "DNS")
+            add(zone_walk.findings(result["zone_walk"]), "DNS")
 
     discovered_cnames: dict[str, str] = zone_transfer.leaked_hosts(axfr, domain) if axfr else {}
+    sub_report = None
     if exists and args.subdomain:
-        with Step(term, "Passive subdomains") as step:
+        with Step(term, result, "Passive subdomains") as step:
             sub_report = subdomains.enumerate_passive(domain, timeout=args.http_timeout, cache=not args.no_cache)
             leaked = zone_transfer.leaked_names(axfr, domain) if axfr else set()
             if leaked:
@@ -379,19 +462,20 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
                 step.summary += f" · cached: {', '.join(sorted(sub_report.cached))}"
             if down:
                 step.summary += f" · no answer: {', '.join(down)}"
+    if sub_report is not None:
         if args.resolve:
-            with Step(term, "Resolution") as step:
+            with Step(term, result, "Resolution") as step:
                 wildcard_ips = bruteforce.detect_wildcard(resolver, domain)
                 sub_report.resolved = subdomains.resolve_all(resolver, sub_report.subdomains, threads=args.threads, wildcard_ips=wildcard_ips)
                 step.summary = f"{sum(1 for i in sub_report.resolved.values() if not i.get('wildcard'))} live"
-            discovered_cnames.update({h: i["cname"] for h, i in sub_report.resolved.items() if "cname" in i})
-            add([{"severity": "HIGH", "title": f"Dangling CNAME: {h} -> {i['cname']}",
-                  "detail": "Target does not resolve; verify whether the resource can be claimed."}
-                 for h, i in sub_report.resolved.items() if i.get("dangling")], "Subdomains")
+                discovered_cnames.update({h: i["cname"] for h, i in sub_report.resolved.items() if "cname" in i})
+                add([{"severity": "HIGH", "title": f"Dangling CNAME: {h} -> {i['cname']}",
+                      "detail": "Target does not resolve; verify whether the resource can be claimed."}
+                     for h, i in sub_report.resolved.items() if i.get("dangling")], "Subdomains")
         result["subdomains"] = sub_report.to_dict()
 
     if exists and args.urls:
-        with Step(term, "Archived URLs") as step:
+        with Step(term, result, "Archived URLs") as step:
             download = archive.fetch(domain, timeout=75.0)
             known = known_names(domain, result)
             if download["rows"]:
@@ -402,7 +486,7 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
                 result["archive"] = {"error": f"Wayback Machine: {download['error']}", "urls": 0}
             step.summary = result["archive"].get("error") or (f"{result['archive']['urls']} URLs, {len(result['archive']['sensitive'])} sensitive"
                                                               + (" (partial)" if result["archive"].get("partial") else ""))
-        add(archive.findings(result["archive"]), "Recon")
+            add(archive.findings(result["archive"]), "Recon")
 
     if exists and args.bruteforce:
         try:
@@ -412,7 +496,7 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             if term:
                 term.error(f"cannot read wordlist: {exc}")
         if words:
-            with Step(term, "Brute force") as step:
+            with Step(term, result, "Brute force") as step:
                 bf = bruteforce.bruteforce(resolver, domain, words, threads=args.threads, rate=args.rate,
                                            progress=lambda d, t: (d % 25 == 0 or d == t) and step.update(f"brute force {d}/{t}"))
                 seeds = known_names(domain, result) | set(bf.found)
@@ -421,7 +505,7 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
                     bruteforce.recursive_bruteforce(resolver, bf, seeds, threads=args.threads, rate=args.rate)
                 result["bruteforce"] = bf.to_dict()
                 step.summary = f"{len(bf.found) + len(bf.recursive)} found / {bf.tried} tried"
-            discovered_cnames.update({h: i["cname"] for h, i in {**bf.found, **bf.recursive}.items() if "cname" in i})
+                discovered_cnames.update({h: i["cname"] for h, i in {**bf.found, **bf.recursive}.items() if "cname" in i})
 
     if exists and args.permutations:
         seeds = known_names(domain, result)
@@ -429,15 +513,15 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             if term:
                 term.warn("-P needs known names: combine it with -sd, -b, -zt or -zw")
         else:
-            with Step(term, "Permutations") as step:
+            with Step(term, result, "Permutations") as step:
                 perm = permutations.run(resolver, domain, seeds, threads=args.threads, rate=args.rate, limit=args.perm_limit,
                                         progress=lambda d, t: (d % 50 == 0 or d == t) and step.update(f"permutations {d}/{t}"))
                 result["permutations"] = perm
                 step.summary = f"{len(perm['found'])} found / {perm['tried']} tried"
-            discovered_cnames.update({h: i["cname"] for h, i in perm["found"].items() if "cname" in i})
-            if perm["found"]:
-                add([{"severity": "INFO", "title": f"{len(perm['found'])} hidden host(s) found by permutations",
-                      "detail": ", ".join(list(perm["found"])[:8])}], "Subdomains")
+                discovered_cnames.update({h: i["cname"] for h, i in perm["found"].items() if "cname" in i})
+                if perm["found"]:
+                    add([{"severity": "INFO", "title": f"{len(perm['found'])} hidden host(s) found by permutations",
+                          "detail": ", ".join(list(perm["found"])[:8])}], "Subdomains")
 
     host_ips: dict[str, list[str]] = {}
     host_cnames: dict[str, list[str]] = {}
@@ -448,16 +532,16 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
         for host, ips in host_ips.items():
             for ip in ips:
                 ip_hosts.setdefault(ip, set()).add(host)
-        with Step(term, "IP intelligence") as step:
+        with Step(term, result, "IP intelligence") as step:
             result["ips"] = ipintel.enrich(ip_hosts, host_cnames, use_internetdb=not args.no_internetdb,
                                            threads=min(args.threads, 10), http_timeout=args.http_timeout,
                                            primary_hosts={domain, f"www.{domain}"})
             step.summary = f"{len(result['ips']['ips'])} IPs in {len(result['ips']['asns'])} networks"
-        add(ipintel.findings(result["ips"]), "Infrastructure")
+            add(ipintel.findings(result["ips"]), "Infrastructure")
 
     if exists and args.netblocks:
         rows = (result.get("ips") or {}).get("ips")
-        with Step(term, "Netblocks & PTR sweep") as step:
+        with Step(term, result, "Netblocks & PTR sweep") as step:
             if rows is None:
                 ip_map: dict[str, set[str]] = {}
                 for host, ips in host_ips.items():
@@ -467,32 +551,32 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
             result["netblocks"] = netblocks.run(resolver, domain, cloud.brand_candidates(domain), rows,
                                                 limit=args.ptr_limit, threads=args.threads, timeout=args.http_timeout)
             step.summary = f"{len(result['netblocks']['ranges'])} ranges, {len(result['netblocks'].get('ptr', {}))} PTR"
-        add(netblocks.findings(result["netblocks"]), "Infrastructure")
+            add(netblocks.findings(result["netblocks"]), "Infrastructure")
 
     if exists and args.http:
         # Never probe names pointing at loopback/private space: a hostile zone could aim the scanner at your own network.
         routable = {h for h, ips in host_ips.items() if all(ipaddress.ip_address(ip).is_global for ip in ips)}
         order = sorted(routable, key=lambda h: (h != domain, h != f"www.{domain}", h))
-        with Step(term, "Web services") as step:
+        with Step(term, result, "Web services") as step:
             result["http"] = http_probe.probe_all(order, domain, threads=args.threads, timeout=min(args.http_timeout, 10.0),
                                                   limit=args.http_limit)
             result["http"]["skipped_private"] = sorted(set(host_ips) - routable)
             step.summary = f"{result['http']['alive']}/{result['http']['probed']} answered" + (
                 f", {result['http']['skipped']} not probed (--http-limit)" if result["http"].get("skipped") else "")
-        add(http_probe.findings(result["http"]), "Web")
-        add(web_extras.findings(result["http"].get("extras") or {}, domain), "Web")
-        if args.js:
-            with Step(term, "JavaScript analysis") as step:
+            add(http_probe.findings(result["http"]), "Web")
+            add(web_extras.findings(result["http"].get("extras") or {}, domain), "Web")
+        if args.js and "http" in result:
+            with Step(term, result, "JavaScript analysis") as step:
                 result["js"] = js_analysis.analyze(result["http"], domain, threads=min(args.threads, 10),
                                                    timeout=min(args.http_timeout, 10.0))
                 step.summary = (f"{result['js']['analysed']} files, {len(result['js']['endpoints'])} endpoints, "
                                 f"{len(result['js']['secrets'])} secrets")
-            add(js_analysis.findings(result["js"], set(host_ips) | known_names(domain, result)), "Web")
-        for row in result["http"].get("hosts", []):
+                add(js_analysis.findings(result["js"], set(host_ips) | known_names(domain, result)), "Web")
+        for row in (result.get("http") or {}).get("hosts", []):
             row.pop("inline_js", None)
-        if args.screenshots:
-            targets, beyond_limit = screenshots.select_targets(result["http"].get("hosts", []), domain, args.shot_limit)
-            with Step(term, "Screenshots") as step:
+        if args.screenshots and "http" in result:
+            with Step(term, result, "Screenshots") as step:
+                targets, beyond_limit = screenshots.select_targets(result["http"].get("hosts", []), domain, args.shot_limit)
                 result["screenshots"] = screenshots.capture(targets, domain, args.screenshots_dir, timeout=min(args.http_timeout, 15.0),
                                                             concurrency=min(args.threads, 6), backend=args.screenshot_backend)
                 result["screenshots"]["not_captured_limit"] = beyond_limit
@@ -505,35 +589,35 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
 
     if exists and args.buckets:
         extra = sorted(set((result.get("js") or {}).get("buckets", [])) | set(firebase_projects(resolver, domain, result)))
-        with Step(term, "Cloud buckets") as step:
+        with Step(term, result, "Cloud buckets") as step:
             result["buckets"] = buckets.scan(resolver, cloud.brand_candidates(domain), extra, threads=args.threads,
                                              timeout=min(args.http_timeout, 10.0))
             step.summary = f"{len(result['buckets']['found'])} found / {result['buckets']['tested']} names"
-        add(buckets.findings(result["buckets"]), "Cloud")
+            add(buckets.findings(result["buckets"]), "Cloud")
 
     if exists and args.related:
-        with Step(term, "Related domains") as step:
+        with Step(term, result, "Related domains") as step:
             result["related"] = related.find(resolver, domain, cloud.brand_candidates(domain), result,
                                              timeout=max(args.http_timeout, 30.0))
             step.summary = f"{sum(1 for r in result['related']['domains'] if r['evidence'])} likely, {len(result['related']['domains'])} registered"
-        add(related.findings(result["related"]), "Recon")
+            add(related.findings(result["related"]), "Recon")
 
     if exists and args.checks:
-        with Step(term, "DNS posture & takeovers") as step:
+        with Step(term, result, "DNS posture & takeovers") as step:
             chk = checks.run_checks(resolver, domain, timeout=args.timeout, extra_cnames=discovered_cnames,
                                     verify_takeovers=not args.no_verify_takeover)
             result["checks"] = chk.to_dict()
+            add(chk.findings, "DNS")
             step.update("auditing delegations")
             result["delegations"] = delegations.audit(resolver, domain, known_names(domain, result) | set(host_ips),
                                                       timeout=min(args.timeout, 4.0), threads=min(args.threads, 10))
+            add(delegations.findings(result["delegations"]), "DNS")
             step.update("checking referenced domains")
             result["expired"] = expired.check(resolver, domain, result, timeout=min(args.http_timeout, 10.0))
+            add(expired.findings(result["expired"]), "Takeover")
             broken = sum(1 for d in result["delegations"]["delegations"] if not d["healthy"])
             available = sum(1 for d in result["expired"]["domains"] if d["state"] != "registered")
             step.summary = f"{len(result['delegations']['delegations'])} delegations ({broken} broken), {available} unregistered references"
-        add(chk.findings, "DNS")
-        add(delegations.findings(result["delegations"]), "DNS")
-        add(expired.findings(result["expired"]), "Takeover")
 
     unique: dict[str, dict[str, str]] = {}
     for finding in findings:  # the same issue can be reported by several modules
@@ -560,7 +644,7 @@ def scan_target(domain: str, args: argparse.Namespace, term: Terminal | None) ->
     if args.save or args.diff:
         saved = history.save(state_dir, result)
         if term:
-            term.console.print(f"[dim]scan saved to {saved}[/]")
+            term.err.print(f"[dim]scan saved to {saved}[/]")
     return result
 
 
@@ -590,32 +674,18 @@ def compute_stats(result: dict[str, Any]) -> dict[str, int]:
     return stats
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    color = not (args.no_color or args.json)
-    targets = collect_targets(args, parser)
-    apply_defaults(args)
-    text_output = bool(args.output) and Path(args.output).suffix.lower() not in (".json", ".html", ".htm")
-    term = None if args.json else Terminal(color=color, verbose=args.verbose, record=text_output, progress=not args.quiet)
-    if term and not (args.no_banner or args.quiet):
-        term.banner()
-
-    results: list[dict[str, Any]] = []
-    try:
-        for domain in targets:
-            results.append(scan_target(domain, args, term))
-    except KeyboardInterrupt:
-        print("\ninterrupted by user; writing partial results", file=sys.stderr)
-
+def write_outputs(args: argparse.Namespace, results: list[dict[str, Any]], term: Terminal | None) -> None:
     payload: Any = results[0] if len(results) == 1 else results
     if args.json:
         print(output.to_json(payload))
     written: list[Path] = []
     if args.html and results:
-        path = Path(args.html).expanduser()
-        path.write_text(html_report.render(results), encoding="utf-8")
-        written.append(path)
+        if args.html == "-":
+            sys.stdout.write(html_report.render(results))
+        else:
+            path = Path(args.html).expanduser()
+            path.write_text(html_report.render(results), encoding="utf-8")
+            written.append(path)
     if args.output and results:
         path = Path(args.output).expanduser()
         suffix = path.suffix.lower()
@@ -626,10 +696,48 @@ def main(argv: list[str] | None = None) -> int:
         elif term is not None:
             path.write_text(term.export_text(), encoding="utf-8")
         written.append(path)
-    if term:
-        for path in written:
-            term.console.print(f"[green]✓[/] report written to [bold]{path}[/]")
-    elif written:
-        for path in written:
+    for path in written:  # messages go to stderr: stdout holds only the report
+        if term:
+            term.err.print(f"[green]✓[/] report written to [bold]{path}[/]")
+        else:
             print(f"report written to {path}", file=sys.stderr)
-    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Exit status: 0 success, 1 a target or a module failed, 2 usage error, 130 interrupted (Ctrl-C)."""
+    if (sys.argv[1:] if argv is None else argv) == [] and sys.stdin.isatty():
+        sys.stderr.write(concise_help())
+        return 2
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.output == "-":  # JSON on stdout, like --json
+        args.output, args.json = None, True
+    if args.html == "-" and args.json:
+        parser.error("--html - and --json (or -o -) both write to stdout: keep one of them")
+    quiet_stdout = args.json or args.html == "-"  # stdout carries a document: no text report on it
+    color = not (args.no_color or quiet_stdout)
+    targets = collect_targets(args, parser)
+    apply_defaults(args)
+    text_output = bool(args.output) and Path(args.output).suffix.lower() not in (".json", ".html", ".htm")
+    term = None if quiet_stdout else Terminal(color=color, verbose=args.verbose, record=text_output, progress=not args.quiet)
+    if term and not (args.no_banner or args.quiet):
+        term.banner()
+
+    results: list[dict[str, Any]] = []
+    interrupted = False
+    try:
+        for domain in targets:
+            results.append(scan_safely(domain, args, term))
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\ninterrupted by user; writing partial results (Ctrl-C again to quit now)", file=sys.stderr)
+    try:
+        write_outputs(args, results, term)
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        print(f"dnspector: cannot write the report: {exc}", file=sys.stderr)
+        return 1
+    if interrupted:
+        return 130
+    return 1 if any(r.get("error") or r.get("module_errors") for r in results) else 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from unittest import mock
 
@@ -1114,6 +1115,116 @@ class SubdomainList(unittest.TestCase):
         page = html_report.render([result])
         self.assertIn('href="#t0-subdomain-list">Subdomains <span>5</span>', page)
         self.assertIn('<a class="kpi" href="#t0-subdomain-list">', page)
+
+
+class CliBehaviour(unittest.TestCase):
+    """clig.dev basics: errors isolated, meaningful exit codes, help that helps."""
+
+    def offline(self):
+        return [mock.patch.object(cli, "build_resolver", lambda *a: mock.Mock(nameservers=["127.0.0.53"])),
+                mock.patch.object(cli, "query", lambda r, n, t: QueryResult(n, t, "OK", records=["x"]))]
+
+    def run_main(self, argv, **patches):
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for p in self.offline():
+                stack.enter_context(p)
+            for target, value in patches.items():
+                module, name = target.rsplit(".", 1)
+                stack.enter_context(mock.patch.object(getattr(cli, module) if module != "cli" else cli, name, value))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_broken_module_does_not_stop_the_scan(self):
+        def boom(*a, **k):
+            raise KeyError("unexpected field")
+
+        def fine(domain, timeout):
+            return {"responding": 1, "outliers": [], "resolvers": [], "failed": 0}
+
+        code, out, err = self.run_main(["example.com", "-s", "-p", "-o", "-"],
+                                       **{"wellknown.discover": boom, "propagation.check": fine})
+        data = json.loads(out)
+        self.assertEqual(code, 1)  # part of the work failed
+        self.assertEqual(data["module_errors"], [{"module": "SRV & well-known names", "error": "KeyError: 'unexpected field'"}])
+        self.assertIn("propagation", data)  # the next module still ran
+        self.assertIn("issues", err)  # says where to report the bug
+        self.assertIn("SRV & well-known names", str(data["data_sources"]))
+
+    def test_exit_codes(self):
+        ok = {"target": "example.com", "findings": []}
+        self.assertEqual(self.run_main(["example.com", "-o", "-"], **{"cli.scan_safely": lambda d, a, t: ok})[0], 0)
+        failed = {"target": "example.com", "error": "could not resolve nameserver"}
+        self.assertEqual(self.run_main(["example.com", "-o", "-"], **{"cli.scan_safely": lambda d, a, t: failed})[0], 1)
+
+        def interrupted(d, a, t):
+            raise KeyboardInterrupt
+        self.assertEqual(self.run_main(["example.com", "-o", "-"], **{"cli.scan_safely": interrupted})[0], 130)
+
+    def test_crash_outside_modules_keeps_partial_results(self):
+        def broken(domain, result):
+            raise ValueError("bad row")
+
+        stubs = {"records.enumerate_records": lambda *a, **k: [], "records.to_dict": lambda recs: {"A": {"records": ["192.0.2.1"]}},
+                 "intel.build": lambda r, d, res: {"services": [], "emails": []}, "intel.findings": lambda data, d: []}
+        code, out, err = self.run_main(["example.com", "-r", "-o", "-"], **stubs, **{"assets.build": broken})
+        data = json.loads(out)
+        self.assertEqual(code, 1)
+        self.assertIn("records", data)  # what was collected before the crash is kept
+        self.assertEqual(data["error"], "internal error: ValueError: bad row")
+        self.assertNotIn("module_errors", data)
+
+    def test_typo_suggestion_and_concise_help(self):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            cli.build_parser().parse_args(["example.com", "--jsn"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("--jsn -> --json", err.getvalue())
+        with mock.patch.object(cli.sys.stdin, "isatty", lambda: True):
+            code, out, err = self.run_main([])
+        self.assertEqual(code, 2)
+        self.assertIn("examples:", err)
+        self.assertEqual(out, "")
+
+    def test_missing_dependency_message(self):
+        import contextlib
+        import io
+        from dnspector import entry
+        err = io.StringIO()
+        missing = ModuleNotFoundError("No module named 'dns'", name="dns")
+        with mock.patch.object(entry.importlib, "import_module", side_effect=missing), contextlib.redirect_stderr(err):
+            self.assertEqual(entry.run(), 1)
+        self.assertIn("'dnspython' is not installed", err.getvalue())
+        self.assertIn("pip install -e .", err.getvalue())
+
+
+class TlsTimeout(unittest.TestCase):
+    def test_slow_handshake_gets_a_second_chance(self):
+        waits = []
+
+        def slow_then_ok(host, port, timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                raise TimeoutError("_ssl.c: The handshake operation timed out")
+            return {"valid": False, "error": "unable to get local issuer certificate"}
+
+        with mock.patch.object(http_probe, "_tls_info", slow_then_ok):
+            info = http_probe.tls_info("example.com", timeout=6.0)
+        self.assertEqual(waits, [6.0, 12.0])
+        self.assertEqual(info["error"], "unable to get local issuer certificate")
+
+    def test_two_timeouts_give_up(self):
+        def always_slow(host, port, timeout):
+            raise TimeoutError
+
+        with mock.patch.object(http_probe, "_tls_info", always_slow):
+            self.assertIsNone(http_probe.tls_info("example.com", timeout=1.0))
 
 
 if __name__ == "__main__":

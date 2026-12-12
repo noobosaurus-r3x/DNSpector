@@ -3,7 +3,7 @@
 
 import sys
 
-from dnspector.cli import main
+from dnspector.entry import run
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

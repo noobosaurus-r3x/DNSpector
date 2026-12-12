@@ -15,7 +15,7 @@ import requests
 
 from dnspector import web_extras
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.8"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 DNSpector/2.9"
 MAX_BODY = 200_000
 MAX_HOPS = 6
 
@@ -152,7 +152,19 @@ def grade(headers: dict[str, str], https: bool) -> tuple[str, dict[str, bool]]:
 
 
 def tls_info(host: str, port: int = 443, timeout: float = 6.0) -> dict[str, Any] | None:
-    """Grab the leaf certificate; validation errors are reported, not fatal."""
+    """Grab the leaf certificate; validation errors are reported, not fatal.
+
+    A slow handshake is not a missing TLS service: after a timeout, one more try with twice the time.
+    """
+    for wait in (timeout, timeout * 2):
+        try:
+            return _tls_info(host, port, wait)
+        except TimeoutError:
+            continue
+    return None
+
+
+def _tls_info(host: str, port: int, timeout: float) -> dict[str, Any] | None:
     info: dict[str, Any] = {}
     context = ssl.create_default_context()
     der = None
@@ -165,6 +177,8 @@ def tls_info(host: str, port: int = 443, timeout: float = 6.0) -> dict[str, Any]
     except ssl.SSLCertVerificationError as exc:
         info["valid"] = False
         info["error"] = exc.verify_message or str(exc)
+    except TimeoutError:
+        raise
     except (OSError, ssl.SSLError):
         return None  # no TLS service (refused, reset, handshake failure): not a certificate problem
     if der is None:

@@ -98,8 +98,8 @@ Several targets at once:
 
 ```bash
 dnspector example.com example.org -e
-dnspector -iL scope.txt -a --json -o results.json
-cat scope.txt | dnspector -c --json
+dnspector -iL scope.txt -a -o results.json
+cat scope.txt | dnspector -c -o -          # targets on stdin, JSON on stdout
 ```
 
 ### Main options
@@ -114,7 +114,7 @@ cat scope.txt | dnspector -c --json
 | `--diff` / `--save` | Compare with the last saved scan, or just save it. History lives in `~/.local/share/dnspector/scans` (`--state-dir`), readable by you only. |
 | `--perm-limit N` / `--walk-limit N` / `--ptr-limit N` | Caps for `-P`, `-zw` and `-N`. |
 | `--no-verify-takeover` | In `-c`, do not fetch pages to confirm takeover fingerprints. |
-| `--html FILE` | Write a self-contained HTML report: host panel, sortable and filterable tables, exports, copyable commands, search. See [HTML report](#html-report). |
+| `--html FILE` | Write a self-contained HTML report: host panel, sortable and filterable tables, exports, copyable commands, search. See [HTML report](#html-report). `--html -` writes it to stdout. |
 | `--http-limit N` | Optional cap on hosts probed by `-H`. No limit by default (`0`); set one for huge scopes or programs with strict rate limits. The report says when a cap left hosts out. |
 | `--no-internetdb` | Do not send IPs to Shodan InternetDB in `-i`. |
 | `--no-cache` | Never reuse the last result of a passive source that fails. By default, each successful source is kept for 30 days in `~/.cache/dnspector/sources`, and reused (marked "cached") when that source fails on a later scan. |
@@ -123,12 +123,25 @@ cat scope.txt | dnspector -c --json
 | `--rate N` | Max queries per second for brute force. |
 | `-t S` / `--http-timeout S` | DNS and HTTP timeouts in seconds. |
 | `--json` | JSON on stdout, nothing else. |
-| `-o FILE` | Also write results to a file: `.json`, `.html`, or plain text for anything else. |
+| `-o FILE` | Also write results to a file: `.json`, `.html`, or plain text for anything else. `-o -` writes JSON to stdout, like `--json`. |
 | `-v` | Full zone dumps, unresolved and dead hosts, every nameserver IP for AXFR. |
 | `-q` | No banner and no progress spinner. |
-| `--no-color` | Disable colors. Non-TTY output is detected automatically. |
+| `--no-color` | Disable colors. Non-TTY output and the `NO_COLOR` variable are detected automatically. |
 
-Run `dnspector -h` for the full list.
+Run `dnspector -h` for the full list. Running `dnspector` without a target shows a short help with examples, and a mistyped flag gets a suggestion.
+
+### Output streams and exit status
+
+The report goes to stdout. The banner, progress lines, warnings and errors go to stderr, so `dnspector example.com -a -o - > scan.json` gives a clean JSON file.
+
+| Exit status | Meaning |
+|---|---|
+| `0` | Every target was scanned. Data sources that did not answer are listed in the report but do not count as failures. |
+| `1` | A target could not be scanned (for example an unreachable nameserver), or a module failed. |
+| `2` | Usage error: unknown flag, no valid target. |
+| `130` | Interrupted with Ctrl-C. Partial results are still written; a second Ctrl-C quits at once. |
+
+A module that fails because of a bug does not stop the scan. The other modules still run, the report lists the failed module, and the message says where to report it. Add `-v` to see the traceback.
 
 ## Example output
 
@@ -191,6 +204,7 @@ The test suite is offline and mocks every DNS answer.
 
 ```
 dnspector/
+  entry.py           console entry point (clear message when a dependency is missing)
   cli.py             argument parsing and orchestration
   resolver.py        dnspython wrapper returning structured results
   records.py         record enumeration
