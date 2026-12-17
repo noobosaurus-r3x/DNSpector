@@ -2,7 +2,9 @@
 
 DNS reconnaissance for bug bounty and security assessments. One command maps a domain's DNS, mail, subdomains, web services and cloud footprint, then lists what looks exploitable, sorted by severity. No API key needed.
 
-![HTML report of a scan of zonetransfer.me](docs/report.png)
+![Findings in the HTML report for zonetransfer.me](docs/report.png)
+
+*The capture shows a scan of [zonetransfer.me](https://digi.ninja/projects/zonetransferme), a domain set up on purpose to teach zone transfers: everything in it is public.*
 
 Subdomain enumerators give you names. DNSpector tells you what is wrong with them:
 
@@ -139,9 +141,6 @@ Scanning zonetransfer.me via 127.0.0.53
   Web hosting       DigitalOcean (cloud)
 
   35 subdomains   17 live hosts   4 web services   16 IPs
-
-  Incomplete data: 1 of 10 sources did not answer fully
-  AlienVault OTX  subdomains  refused (HTTP 403)
 
 ▌ Findings  2 high  2 medium  6 low  3 info
  HIGH  DNS           Zone transfer allowed on nsztm1.digi.ninja (81.4.108.41)
