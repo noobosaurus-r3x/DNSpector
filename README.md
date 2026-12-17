@@ -2,7 +2,7 @@
 
 DNS reconnaissance for bug bounty and security assessments. One command maps a domain's DNS, mail, subdomains, web services and cloud footprint, then lists what looks exploitable, sorted by severity. No API key needed.
 
-![Findings in the HTML report for zonetransfer.me](docs/report.png)
+![Findings in the HTML report for zonetransfer.me](docs/findings.png)
 
 *The capture shows a scan of [zonetransfer.me](https://digi.ninja/projects/zonetransferme), a domain set up on purpose to teach zone transfers: everything in it is public.*
 

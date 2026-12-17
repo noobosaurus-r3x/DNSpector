@@ -17,4 +17,4 @@ reports/
 *.jpg
 *.jpeg
 *.webp
-!docs/report.png
+!docs/findings.png
