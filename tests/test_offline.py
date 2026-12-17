@@ -1227,5 +1227,43 @@ class TlsTimeout(unittest.TestCase):
             self.assertIsNone(http_probe.tls_info("example.com", timeout=1.0))
 
 
+class ZoneTransferTargets(unittest.TestCase):
+    """-n sets the resolver; AXFR must still go to the domain's own nameservers."""
+
+    NS_IPS = {"ns1.example.com": ["192.0.2.1"], "ns2.example.com": ["192.0.2.2"]}
+
+    def run_axfr(self, nameserver, authoritative=False, ns_names=("ns1.example.com.", "ns2.example.com.")):
+        ips = {**self.NS_IPS, "1.1.1.1": ["1.1.1.1"], "hidden.example.com": ["192.0.2.9"]}
+        with mock.patch.object(zone_transfer, "query_records", return_value=list(ns_names)), \
+                mock.patch.object(zone_transfer, "resolve_host_ips", side_effect=lambda host, timeout=0: ips.get(host, [])), \
+                mock.patch.object(zone_transfer, "is_authoritative", return_value=authoritative) as aa, \
+                mock.patch.object(zone_transfer, "attempt_axfr", return_value=(False, "Zone transfer error: REFUSED")) as axfr:
+            results = zone_transfer.check_zone_transfer(mock.Mock(), "example.com", nameserver)
+        return [call.args[1] for call in axfr.call_args_list], results, aa
+
+    def test_public_resolver_is_not_the_axfr_target(self):
+        tried, _results, _aa = self.run_axfr("1.1.1.1")
+        self.assertEqual(tried, ["192.0.2.1", "192.0.2.2"])
+
+    def test_hidden_primary_given_with_n_is_tried_too(self):
+        tried, results, _aa = self.run_axfr("hidden.example.com", authoritative=True)
+        self.assertEqual(tried, ["192.0.2.1", "192.0.2.2", "192.0.2.9"])
+        self.assertEqual(results[-1].nameserver, "hidden.example.com")
+
+    def test_listed_nameserver_given_with_n_is_not_tried_twice(self):
+        tried, _results, aa = self.run_axfr("ns1.example.com")
+        self.assertEqual(tried, ["192.0.2.1", "192.0.2.2"])
+        aa.assert_not_called()
+
+    def test_n_is_used_when_the_domain_has_no_ns_records(self):
+        tried, _results, _aa = self.run_axfr("hidden.example.com", ns_names=())
+        self.assertEqual(tried, ["192.0.2.9"])
+
+    def test_nothing_to_try(self):
+        tried, results, _aa = self.run_axfr(None, ns_names=())
+        self.assertEqual(tried, [])
+        self.assertEqual(results[0].error, "no NS records found for domain")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import dns.exception
+import dns.flags
+import dns.message
 import dns.query
+import dns.rcode
 import dns.resolver
 import dns.zone
 
@@ -56,6 +59,17 @@ def pick_ips(ips: list[str], all_ips: bool) -> list[str]:
     return v4 + v6
 
 
+def is_authoritative(domain: str, server_ip: str, timeout: float = 5.0) -> bool:
+    """True when ``server_ip`` answers for ``domain`` itself (AA flag), not as a recursive resolver."""
+    request = dns.message.make_query(domain, "SOA")
+    request.flags &= ~dns.flags.RD
+    try:
+        response = dns.query.udp(request, server_ip, timeout=timeout)
+    except (dns.exception.DNSException, OSError):
+        return False
+    return bool(response.flags & dns.flags.AA) and response.rcode() == dns.rcode.NOERROR
+
+
 def check_zone_transfer(
     resolver: dns.resolver.Resolver,
     domain: str,
@@ -63,23 +77,28 @@ def check_zone_transfer(
     timeout: float = 10.0,
     all_ips: bool = False,
 ) -> list[AxfrResult]:
-    """Try AXFR against ``nameserver`` if given, else against every NS of ``domain``."""
+    """Try AXFR against every NS of ``domain``, plus ``nameserver`` when it is authoritative for it.
+
+    ``nameserver`` is usually the resolver given with -n (1.1.1.1...), which never allows AXFR: it is
+    only tried when it answers authoritatively, such as a hidden primary missing from the NS records.
+    """
     targets: list[tuple[str, str]] = []
-    if nameserver:
-        for ip in resolve_host_ips(nameserver, timeout):
-            targets.append((nameserver, ip))
-        if not targets:
-            return [AxfrResult(nameserver, "", False, error="could not resolve nameserver")]
-    else:
-        ns_names = [ns.rstrip(".") for ns in query_records(resolver, domain, "NS")]
-        if not ns_names:
-            return [AxfrResult("", "", False, error="no NS records found for domain")]
-        for ns in sorted(ns_names):
-            ips = pick_ips(resolve_host_ips(ns, timeout), all_ips)
-            if not ips:
-                targets.append((ns, ""))
-            for ip in ips:
-                targets.append((ns, ip))
+    ns_names = [ns.rstrip(".") for ns in query_records(resolver, domain, "NS")]
+    for ns in sorted(ns_names):
+        ips = pick_ips(resolve_host_ips(ns, timeout), all_ips)
+        if not ips:
+            targets.append((ns, ""))
+        for ip in ips:
+            targets.append((ns, ip))
+    if nameserver and nameserver.rstrip(".").lower() not in {ns.lower() for ns in ns_names}:
+        known = {ip for _ns, ip in targets}
+        extra = [ip for ip in pick_ips(resolve_host_ips(nameserver, timeout), all_ips) if ip not in known]
+        for ip in extra:
+            if not ns_names or is_authoritative(domain, ip, min(timeout, 5.0)):
+                targets.append((nameserver, ip))
+    if not targets:
+        error = "could not resolve nameserver" if nameserver and not ns_names else "no NS records found for domain"
+        return [AxfrResult(nameserver or "", "", False, error=error)]
 
     results: list[AxfrResult] = []
     for ns, ip in targets:
